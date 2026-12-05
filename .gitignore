@@ -1,0 +1,9 @@
+build/
+state/
+*.o
+*.log
+*.pem
+*.key
+.DS_Store
+.idea/
+.vscode/
