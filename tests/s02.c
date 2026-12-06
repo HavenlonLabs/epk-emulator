@@ -91,6 +91,7 @@ static void expect_ok(const struct packet *reply, uint8_t type)
 static void expect_error(const struct packet *reply, uint8_t response, uint8_t request, uint8_t code)
 {
     assert(reply->message.type == response && (reply->flags & EPK_ERROR));
+    assert(reply->message.length == 8);
     assert(field(reply, EPK_TLV_ERROR, 1).value[0] == code);
     assert(field(reply, EPK_TLV_ERROR_REQUEST, 1).value[0] == request);
 }
@@ -170,6 +171,15 @@ static void sign_command(struct fixture *fixture, struct packet *reply)
     append(&payload, EPK_TLV_SLOT, slot, sizeof slot);
     append(&payload, EPK_TLV_DIGEST_HEX, digest, sizeof digest - 1);
     exchange(fixture, EPK_SIGN_REQ, &payload, reply);
+}
+
+static void expect_protected_locked(struct fixture *fixture)
+{
+    struct packet reply;
+    key_request(fixture, EPK_READ_KEY_REQ, &reply);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_READ_KEY_REQ, EPK_ERR_PIN_LOCKED);
+    sign_command(fixture, &reply);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_PIN_LOCKED);
 }
 
 static void check_signature(const uint8_t *raw_key, const uint8_t *raw_signature)
@@ -337,8 +347,7 @@ static void restart_check(const char *directory)
     assert(fixture.device);
     verify_status(&fixture, 1);
     struct packet reply;
-    sign_command(&fixture, &reply);
-    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_PIN_LOCKED);
+    expect_protected_locked(&fixture);
     struct epk_pin_parameters parameters = get_parameters(&fixture);
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, changed_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_OK, 0);
@@ -420,23 +429,27 @@ int main(int argc, char **argv)
     pin_operation(&fixture, EPK_PIN_SET_REQ, &parameters, initial_derived, NULL, &reply);
     expect_error(&reply, EPK_PIN_SET_RESP, EPK_PIN_SET_REQ, EPK_ERR_PIN_SET);
     verify_status(&fixture, 1);
-    get_public(&fixture, original);
-    sign_command(&fixture, &reply);
-    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_PIN_LOCKED);
+    expect_protected_locked(&fixture);
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, initial_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_OK, 0);
+    get_public(&fixture, original);
     sign_command(&fixture, &reply);
     expect_ok(&reply, EPK_SIGN_RESP);
     check_signature(original, field(&reply, EPK_TLV_SIGNATURE, EPK_SIGNATURE_SIZE).value);
+    epk_device_lock(fixture.device);
+    expect_protected_locked(&fixture);
+    pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, initial_derived, NULL, &reply);
+    expect_verify(&reply, EPK_VERIFY_OK, 0);
     puts("PASS production-mode GEN_KEY gate, READ_KEY gate, P-256 raw X/Y and raw R/S prehashed signature");
 
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &blank, initial_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_PARAMETERS, 0);
-    sign_command(&fixture, &reply);
-    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_PIN_LOCKED);
+    expect_protected_locked(&fixture);
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, wrong_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_AUTH, 1);
+    expect_protected_locked(&fixture);
     epk_reset_rx(&fixture.rx);
+    epk_device_lock(fixture.device);
     fixture.now += EPK_PIN_WAIT_MS - 1;
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, initial_derived, NULL, &reply);
     expect_error(&reply, EPK_PIN_VERIFY_RESP, EPK_PIN_VERIFY_REQ, EPK_ERR_BUSY);
@@ -446,15 +459,12 @@ int main(int argc, char **argv)
     pin_operation(&fixture, EPK_PIN_MODIFY_REQ, &parameters, initial_derived, changed_derived, &reply);
     expect_ok(&reply, EPK_PIN_MODIFY_RESP);
     assert(reply.message.length == 0);
-    get_public(&fixture, after);
-    assert(memcmp(original, after, sizeof original) == 0);
     repeated = get_parameters(&fixture);
     assert(parameters.iterations == repeated.iterations && !memcmp(parameters.salt, repeated.salt, sizeof parameters.salt));
-    sign_command(&fixture, &reply);
-    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_PIN_LOCKED);
+    expect_protected_locked(&fixture);
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, initial_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_AUTH, 1);
-    puts("PASS PIN set/modify/verify, 10 s BUSY, 32-bit tick rollover, reconnect retains RAM");
+    puts("PASS PIN set/modify/verify, 10 s BUSY across reconnect, 32-bit tick rollover");
 
     epk_device_close(fixture.device);
     pid_t pid = fork();
@@ -469,6 +479,9 @@ int main(int argc, char **argv)
     assert(fixture.device);
     assert(!strcmp(serial, epk_device_get_serial(fixture.device)) && !strcmp(usb, epk_device_get_usb_serial(fixture.device)));
     assert(!epk_device_open(directory, false));
+    expect_protected_locked(&fixture);
+    pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, changed_derived, NULL, &reply);
+    expect_verify(&reply, EPK_VERIFY_OK, 0);
     get_public(&fixture, after);
     assert(memcmp(original, after, sizeof original) == 0);
     puts("PASS separate-process restart, stable test identity and key, RAM counters and unlock cleared");
@@ -499,6 +512,9 @@ int main(int argc, char **argv)
     parameters = get_parameters(&fixture);
     pin_operation(&fixture, EPK_PIN_SET_REQ, &parameters, changed_derived, NULL, &reply);
     expect_ok(&reply, EPK_PIN_SET_RESP);
+    expect_protected_locked(&fixture);
+    pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, changed_derived, NULL, &reply);
+    expect_verify(&reply, EPK_VERIFY_OK, 0);
     get_public(&fixture, after);
     assert(memcmp(original, after, sizeof original) != 0);
     assert(!strcmp(serial, epk_device_get_serial(fixture.device)) && !strcmp(usb, epk_device_get_usb_serial(fixture.device)));
@@ -512,10 +528,11 @@ int main(int argc, char **argv)
     expect_ok(&reply, EPK_GEN_KEY_RESP);
     memcpy(original, field(&reply, EPK_TLV_PUBLIC_KEY, EPK_PUBLIC_SIZE).value, sizeof original);
     assert(memcmp(original, after, sizeof original) != 0);
-    get_public(&fixture, after);
-    assert(memcmp(original, after, sizeof original) == 0);
+    expect_protected_locked(&fixture);
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, changed_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_OK, 0);
+    get_public(&fixture, after);
+    assert(memcmp(original, after, sizeof original) == 0);
     sign_command(&fixture, &reply);
     expect_ok(&reply, EPK_SIGN_RESP);
     check_signature(original, field(&reply, EPK_TLV_SIGNATURE, EPK_SIGNATURE_SIZE).value);
@@ -524,6 +541,16 @@ int main(int argc, char **argv)
     assert(chmod(path, 0644) == 0);
     exchange(&fixture, EPK_PIN_STATUS_REQ, NULL, &reply);
     expect_error(&reply, EPK_ERROR_RESP, EPK_PIN_STATUS_REQ, EPK_ERR_INTERNAL);
+    key_request(&fixture, EPK_READ_KEY_REQ, &reply);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_READ_KEY_REQ, EPK_ERR_INTERNAL);
+    assert(chmod(path, 0600) == 0);
+
+    assert(snprintf(path, sizeof path, "%s/slot0.der", directory) > 0);
+    assert(chmod(path, 0644) == 0);
+    key_request(&fixture, EPK_READ_KEY_REQ, &reply);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_READ_KEY_REQ, EPK_ERR_INTERNAL);
+    sign_command(&fixture, &reply);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_INTERNAL);
     assert(chmod(path, 0600) == 0);
     epk_device_close(fixture.device);
     cleanup_directory(directory);

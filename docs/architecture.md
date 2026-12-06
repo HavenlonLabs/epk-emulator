@@ -12,6 +12,6 @@
 
 Module-private device operations are declared in `src/device/device.h`. Headers in `include/` are consumed by multiple modules or by the offline tests. The device and storage structs are opaque at their boundaries. The caller owns an independent frame reassembly context, which uses protocol reset functions.
 
-The gadget event loop serializes I/O. A USB disconnect or a transmit deadline clears pending reports and framing state. The process keeps the PIN timers, lock state, and failure count across a USB reconnect. Restarting the process reloads persisted records and resets that in-memory state.
+The gadget event loop serializes I/O. It watches UDC state notifications as well as endpoint readiness. A USB session change revokes PIN unlock and clears pending reports and reassembly state. The running process keeps the PIN cooldown and failure count across reconnects. A transmit deadline discards pending reports and reassembly state. Restarting the process reloads persisted records and resets the in-memory PIN state.
 
 The state directory is private and locked for one process at a time. Storage preserves the existing files `device-uid`, `slot0.der`, and `pin-record`. Each update uses a temporary file, atomic replacement, and directory synchronization. PIN replacement and recovery contain more than one commit and keep the firmware's operation order.

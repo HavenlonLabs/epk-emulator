@@ -9,9 +9,13 @@ import "C"
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"os/exec"
+	"time"
 	"unsafe"
 
 	"epk-codec-check/internal/adapter/epk/protocol"
@@ -140,4 +144,152 @@ func main() {
 	check(err)
 	assert(!pinSet, "PIN state changed after rejected requests")
 	fmt.Println("PASS CRC rejection, reassembly reset and state recovery")
+	checkKeyGates(func(requests [][]byte, count int) (protocol.Frame, []byte) {
+		return exchange(device, &rx, requests, count)
+	}, true)
+	if transport := os.Getenv("EPK_FIRMWARE_TRANSPORT"); transport != "" {
+		checkFirmwareKeyGates(transport)
+	}
+
+}
+
+// The HDC codec has no SIG_MSG command yet. Use its normal frame/TLV encoding.
+func keyFrames(kind, seq uint8, tlvs ...protocol.TLV) [][]byte {
+	payload, err := protocol.EncodeTLVs(tlvs)
+	check(err)
+	var reports [][]byte
+	count := (len(payload) + protocol.PayloadSize - 1) / protocol.PayloadSize
+	for i := 0; i < count; i++ {
+		start := i * protocol.PayloadSize
+		end := min(start+protocol.PayloadSize, len(payload))
+		frame := protocol.Frame{
+			MsgType: kind, Seq: seq, FragIndex: uint8(i), FragCount: uint8(count),
+			Payload: payload[start:end], TotalLen: uint16(len(payload)),
+		}
+		if i == 0 {
+			frame.Flags |= protocol.FlagStart
+		}
+		if i+1 == count {
+			frame.Flags |= protocol.FlagEnd
+		}
+		report := make([]byte, protocol.FrameSize)
+		check(protocol.BuildFrame(frame, report))
+		reports = append(reports, report)
+	}
+	return reports
+}
+
+type keyExchange func([][]byte, int) (protocol.Frame, []byte)
+
+func checkKeyGates(send keyExchange, expectRealPoint bool) {
+	const signReq, signResp, digestTLV, signatureTLV = 0x0b, 0x0c, 0x41, 0x42
+	const pinNotSet, pinLocked, badParam = 0x0c, 0x0b, 0x07
+	read, err := protocol.NewReadPublicKeyRequest(20)
+	check(err)
+	slot := protocol.TLV{Type: protocol.TLVKeySlot, Value: []byte{0, 0}}
+	digest := protocol.TLV{Type: digestTLV, Value: bytes.Repeat([]byte("aB"), 32)}
+	sign := keyFrames(signReq, 21, slot, digest)
+
+	assertError := func(req [][]byte, code byte) {
+		sent, err := protocol.ParseFrame(req[0])
+		check(err)
+		reply, msg := send(req, 1)
+		assert(reply.MsgType == C.EPK_ERROR_RESP && reply.Seq == sent.Seq &&
+			reply.Flags == protocol.FlagStart|protocol.FlagEnd|protocol.FlagError|protocol.FlagIsResponse,
+			"wrong error envelope for request 0x%02x", sent.MsgType)
+		assert(bytes.Equal(msg, []byte{0xf0, 1, 0, code, 0xf1, 1, 0, sent.MsgType}),
+			"wrong safe error TLVs for request 0x%02x", sent.MsgType)
+	}
+	assertError(read, pinNotSet)
+	assertError(sign, pinLocked)
+	assertError(keyFrames(protocol.MsgReadKeyReq, 22,
+		protocol.TLV{Type: protocol.TLVKeySlot, Value: []byte{1, 0}}), badParam)
+	assertError(keyFrames(protocol.MsgReadKeyReq, 23, slot, slot), badParam)
+	assertError(keyFrames(signReq, 24, slot,
+		protocol.TLV{Type: digestTLV, Value: digest.Value[:63]}), badParam)
+	badDigest := bytes.Clone(digest.Value)
+	badDigest[0] = 'z'
+	assertError(keyFrames(signReq, 25, slot, protocol.TLV{Type: digestTLV, Value: badDigest}), badParam)
+
+	req, err := protocol.NewPinGetSaltIterRequest(26)
+	check(err)
+	frame, msg := send([][]byte{req}, 1)
+	salt, iter, err := protocol.ParsePinGetSaltIter(frame, msg, 26)
+	check(err)
+	derived := bytes.Repeat([]byte{0x11}, 32)
+	set, err := protocol.NewPinSetRequest(27, salt, iter, derived)
+	check(err)
+	frame, msg = send(set, 1)
+	check(protocol.ParsePinSetResponse(frame, msg, 27))
+	assertError(read, pinLocked)
+	assertError(sign, pinLocked)
+
+	verify, err := protocol.NewPinVerifyRequest(28, salt, iter, derived)
+	check(err)
+	frame, msg = send(verify, 1)
+	outcome, err := protocol.ParsePinVerifyResponse(frame, msg, 28)
+	check(err)
+	assert(outcome.VerifyErr == 0, "test PIN did not unlock the device")
+
+	frame, msg = send(read, 2)
+	if expectRealPoint {
+		_, err = protocol.ParseReadPublicKeyResponse(frame, msg, 20)
+		check(err)
+	}
+	assert(frame.MsgType == protocol.MsgReadKeyResp && len(msg) == 67 &&
+		bytes.Equal(msg[:3], []byte{protocol.TLVPublicKey, 64, 0}), "invalid 64-byte public key TLV")
+	frame, msg = send(sign, 2)
+	assert(frame.MsgType == signResp && len(msg) == 67 &&
+		bytes.Equal(msg[:3], []byte{signatureTLV, 64, 0}), "invalid 64-byte signature TLV")
+
+	wrong, err := protocol.NewPinVerifyRequest(29, salt, iter, bytes.Repeat([]byte{0x22}, 32))
+	check(err)
+	frame, msg = send(wrong, 1)
+	outcome, err = protocol.ParsePinVerifyResponse(frame, msg, 29)
+	check(err)
+	assert(outcome.VerifyErr == 3, "expected wrong PIN result")
+	assertError(read, pinLocked)
+	assertError(sign, pinLocked)
+}
+
+func checkFirmwareKeyGates(transport string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, transport, "unset")
+	cmd.Stderr = os.Stderr
+	input, err := cmd.StdinPipe()
+	check(err)
+	output, err := cmd.StdoutPipe()
+	check(err)
+	check(cmd.Start())
+	checkKeyGates(func(requests [][]byte, count int) (protocol.Frame, []byte) {
+		for _, report := range requests {
+			_, err := input.Write(report)
+			check(err)
+		}
+		var first protocol.Frame
+		var merged []byte
+		var reassembler protocol.Reassembler
+		for i := 0; i < count; i++ {
+			report := make([]byte, protocol.FrameSize+1)
+			_, err := io.ReadFull(output, report)
+			check(err)
+			assert(report[0] == 0, "unexpected firmware report ID")
+			frame, err := protocol.ParseFrame(report[1:])
+			check(err)
+			if i == 0 {
+				first = frame
+			}
+			merged, err = reassembler.Push(frame)
+			check(err)
+			assert((merged != nil) == (i+1 == count), "firmware response finished at wrong fragment")
+		}
+		return first, merged
+	}, false)
+	check(input.Close())
+	extra, err := io.ReadAll(output)
+	check(err)
+	check(cmd.Wait())
+	assert(len(extra) == 0, "unexpected firmware response reports")
+	fmt.Println("PASS same HDC READ_KEY/SIG_MSG inputs, PIN gates, response fragments and errors on firmware and Emulator")
 }

@@ -24,6 +24,7 @@ LINK = $(LDFLAGS) $(OPENSSL_LIBS) $(LDLIBS)
 
 LINUX_BIN := $(BUILD_DIR)/linux-factory$(FACTORY_MODE)/epk-emulator
 CHECK_BIN := $(BUILD_DIR)/s03-check
+GADGET_CHECK_BIN := $(BUILD_DIR)/gadget-session-check
 SANITIZE_BIN := $(BUILD_DIR)/s03-check-sanitized
 SANITIZERS := -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
@@ -35,18 +36,19 @@ else
 all: offline-build
 endif
 
-check: offline-build
-	./$(CHECK_BIN)
+check: offline-build $(GADGET_CHECK_BIN)
+	"$(abspath $(CHECK_BIN))"
+	@state=$$(mktemp -d); trap 'rm -rf "$$state"' EXIT; "$(abspath $(GADGET_CHECK_BIN))" "$$state"
 	sh -n scripts/gadget.sh
 	sh -n scripts/check-env.sh
 	sh -n tests/gadget-properties.sh
 	sh -n tests/codec.sh
 ifeq ($(HOST_OS),Linux)
-	sh tests/gadget-properties.sh ./$(LINUX_BIN)
+	sh tests/gadget-properties.sh "$(abspath $(LINUX_BIN))"
 endif
 
 check-sanitize: $(SANITIZE_BIN)
-	./$(SANITIZE_BIN)
+	"$(abspath $(SANITIZE_BIN))"
 
 linux-build: $(LINUX_BIN)
 offline-build: $(CHECK_BIN)
@@ -58,6 +60,10 @@ $(LINUX_BIN): $(GADGET) $(CORE) $(HEADERS) Makefile
 $(CHECK_BIN): tests/s02.c $(CORE) $(HEADERS) Makefile
 	mkdir -p "$(@D)"
 	$(COMPILE) tests/s02.c $(CORE) $(LINK) -o "$@"
+
+$(GADGET_CHECK_BIN): tests/gadget-session.c src/transport/linux_gadget.c $(CORE) $(HEADERS) Makefile
+	mkdir -p "$(@D)"
+	$(COMPILE) tests/gadget-session.c $(CORE) $(LINK) -o "$@"
 
 $(SANITIZE_BIN): tests/s02.c $(CORE) $(HEADERS) Makefile
 	mkdir -p "$(@D)"
@@ -92,5 +98,5 @@ check-codec:
 
 clean:
 	rm -rf "$(BUILD_DIR)/linux-factory0" "$(BUILD_DIR)/linux-factory1" "$(BUILD_DIR)/arm64" \
-		"$(CHECK_BIN)" "$(CHECK_BIN).dSYM" "$(SANITIZE_BIN)" "$(SANITIZE_BIN).dSYM" \
+		"$(CHECK_BIN)" "$(CHECK_BIN).dSYM" "$(GADGET_CHECK_BIN)" "$(GADGET_CHECK_BIN).dSYM" "$(SANITIZE_BIN)" "$(SANITIZE_BIN).dSYM" \
 		"$(BUILD_DIR)/firmware-host"

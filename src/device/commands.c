@@ -86,25 +86,40 @@ static enum epk_error key_command(struct epk_device *device, const struct epk_me
 {
     const uint8_t *slot = required_tlv(msg, EPK_TLV_SLOT, sizeof(uint16_t));
     if (!slot || epk_read_le16(slot) != 0) return EPK_ERR_PARAM;
+    if (msg->type == EPK_READ_KEY_REQ && msg->length != EPK_TLV_HEADER_SIZE + sizeof(uint16_t)) {
+        return EPK_ERR_PARAM;
+    }
     if (msg->type == EPK_SIGN_REQ) {
+        if (msg->length != 2 * EPK_TLV_HEADER_SIZE + sizeof(uint16_t) + 2 * EPK_DIGEST_SIZE) {
+            return EPK_ERR_PARAM;
+        }
         uint8_t digest[EPK_DIGEST_SIZE];
         uint8_t signature[EPK_SIGNATURE_SIZE];
         const uint8_t *hex = required_tlv(msg, EPK_TLV_DIGEST_HEX, 2 * EPK_DIGEST_SIZE);
         if (!digest_from_hex(hex, digest)) return EPK_ERR_PARAM;
         enum epk_error result = key_error(epk_device_sign(device, digest, signature));
-        if (result != EPK_OK) return result;
-        *type = EPK_SIGN_RESP;
-        return epk_tlv_append(payload, size, EPK_TLV_SIGNATURE, signature, sizeof signature)
-            ? EPK_OK : EPK_ERR_OVERFLOW;
+        epk_crypto_clear(digest, sizeof digest);
+        if (result == EPK_OK) {
+            *type = EPK_SIGN_RESP;
+            if (!epk_tlv_append(payload, size, EPK_TLV_SIGNATURE, signature, sizeof signature)) {
+                result = EPK_ERR_INTERNAL;
+            }
+        }
+        epk_crypto_clear(signature, sizeof signature);
+        return result;
     }
 
     uint8_t key[EPK_PUBLIC_SIZE];
     bool generate = msg->type == EPK_GEN_KEY_REQ;
     enum epk_error result = key_error(epk_device_public_key(device, generate, key));
-    if (result != EPK_OK) return result;
-    *type = generate ? EPK_GEN_KEY_RESP : EPK_READ_KEY_RESP;
-    return epk_tlv_append(payload, size, EPK_TLV_PUBLIC_KEY, key, sizeof key)
-        ? EPK_OK : EPK_ERR_OVERFLOW;
+    if (result == EPK_OK) {
+        *type = generate ? EPK_GEN_KEY_RESP : EPK_READ_KEY_RESP;
+        if (!epk_tlv_append(payload, size, EPK_TLV_PUBLIC_KEY, key, sizeof key)) {
+            result = generate ? EPK_ERR_OVERFLOW : EPK_ERR_INTERNAL;
+        }
+    }
+    epk_crypto_clear(key, sizeof key);
+    return result;
 }
 
 static enum epk_error pin_command(struct epk_device *device, const struct epk_message *msg, uint32_t now,

@@ -116,6 +116,11 @@ const char *epk_device_get_usb_serial(const struct epk_device *device)
     return device->usb_serial;
 }
 
+void epk_device_lock(struct epk_device *device)
+{
+    epk_pin_lock(device->pin);
+}
+
 void epk_device_poll(struct epk_device *device, uint32_t now)
 {
     epk_pin_poll_wait(device->pin, now);
@@ -163,6 +168,7 @@ enum epk_pin_status epk_device_pin_modify(struct epk_device *device, const struc
     enum epk_pin_status status = epk_device_pin_verify(device, parameters, old_derived, now, &attempt);
     if (status != EPK_PIN_OK) return status;
     if (attempt.result != EPK_VERIFY_OK) return EPK_PIN_REJECTED;
+    epk_device_lock(device);
     return epk_pin_replace(device->pin, parameters, new_derived);
 }
 
@@ -172,7 +178,10 @@ enum epk_key_status epk_device_public_key(struct epk_device *device, bool regene
         if (!device->factory) return EPK_KEY_DENIED;
         return epk_storage_generate_slot(device->store, out) ? EPK_KEY_OK : EPK_KEY_ERROR;
     }
-    if (epk_pin_cached_status(device->pin) != EPK_PIN_OK) return EPK_KEY_NO_PIN;
+    uint8_t pin_is_set;
+    if (epk_pin_is_set(device->pin, &pin_is_set) != EPK_PIN_OK) return EPK_KEY_ERROR;
+    if (!pin_is_set) return EPK_KEY_NO_PIN;
+    if (!epk_pin_unlocked(device->pin)) return EPK_KEY_LOCKED;
     int found;
     struct epk_crypto_key *key = epk_storage_read_slot(device->store, &found);
     bool ok = key && epk_crypto_public_key(key, out);

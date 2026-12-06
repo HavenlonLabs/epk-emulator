@@ -99,6 +99,11 @@ void epk_pin_poll_wait(struct epk_pin *pin, uint32_t now)
     if (pin->waiting && (uint32_t)(now - pin->failed_at) >= EPK_PIN_WAIT_MS) pin->waiting = false;
 }
 
+void epk_pin_lock(struct epk_pin *pin)
+{
+    pin->unlocked = false;
+}
+
 int epk_pin_unlocked(const struct epk_pin *pin)
 {
     return pin->unlocked;

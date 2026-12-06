@@ -38,6 +38,7 @@ void epk_pin_destroy(struct epk_pin *pin);
 enum epk_pin_status epk_pin_is_set(struct epk_pin *pin, uint8_t *out);
 enum epk_pin_status epk_pin_cached_status(struct epk_pin *pin);
 void epk_pin_poll_wait(struct epk_pin *pin, uint32_t now);
+void epk_pin_lock(struct epk_pin *pin);
 int epk_pin_unlocked(const struct epk_pin *pin);
 enum epk_pin_status epk_pin_parameters(struct epk_pin *pin, struct epk_pin_parameters *parameters);
 enum epk_pin_status epk_pin_set(struct epk_pin *pin, const struct epk_pin_parameters *parameters,

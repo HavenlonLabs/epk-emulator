@@ -137,12 +137,39 @@ static int monotonic_ms(uint32_t *out)
     return 0;
 }
 
+/* The watch and snapshot descriptors have distinct sysfs poll state. */
+static int session_online(int watch_fd, int state_fd)
+{
+    int online = configured(state_fd);
+    if (online <= 0) return online;
+    struct pollfd watch = {.fd = watch_fd, .events = POLLPRI};
+    int ready;
+    do ready = poll(&watch, 1, 0); while (ready < 0 && errno == EINTR);
+    return ready < 0 ? -1 : ready == 0;
+}
+
+static void reset_session(struct epk_device *device, struct epk_rx *rx,
+                          uint8_t output[EPK_RESPONSE_CAPACITY], int *pending, int *index)
+{
+    epk_device_lock(device);
+    epk_reset_rx(rx);
+    epk_crypto_clear(output, EPK_RESPONSE_CAPACITY);
+    *pending = *index = 0;
+}
+
 int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char *state_path,
                      const volatile sig_atomic_t *stop_requested)
 {
+    epk_device_lock(device);
+    int watch_fd = open(state_path, O_RDONLY | O_CLOEXEC);
+    if (watch_fd < 0) {
+        perror("open UDC state watch");
+        return 1;
+    }
     int state_fd = open(state_path, O_RDONLY | O_CLOEXEC);
     if (state_fd < 0) {
         perror("open UDC state");
+        close(watch_fd);
         return 1;
     }
     int fd = -1, pending = 0, index = 0, status = 0;
@@ -151,7 +178,11 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
     uint8_t output[EPK_RESPONSE_CAPACITY];
     struct epk_rx rx = {0};
 
-    while (!*stop_requested) {
+    if (configured(watch_fd) < 0) {
+        perror("initialize UDC state watch");
+        status = 1;
+    }
+    while (!status && !*stop_requested) {
         uint32_t now;
         if (monotonic_ms(&now) != 0) {
             perror("clock_gettime");
@@ -165,24 +196,14 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
             status = 1;
             break;
         }
-        if (!online) {
-            if (fd >= 0) {
-                status = close_hid(fd) < 0;
-                fd = -1;
-                epk_log("USB deconfigured");
-                epk_reset_rx(&rx);
-                epk_crypto_clear(output, sizeof output);
-                pending = index = 0;
-                if (status) break;
-            }
-            if (poll(NULL, 0, STATE_POLL_MS) < 0 && errno != EINTR) {
-                perror("poll UDC");
-                status = 1;
-                break;
-            }
-            continue;
+        if (!online && fd >= 0) {
+            reset_session(device, &rx, output, &pending, &index);
+            status = close_hid(fd) < 0;
+            fd = -1;
+            epk_log("USB deconfigured");
+            if (status) break;
         }
-        if (fd < 0) {
+        if (online && fd < 0) {
             fd = open_hid(hid_path);
             if (fd < 0) {
                 if (errno == EINTR) continue;
@@ -190,6 +211,7 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
                 status = 1;
                 break;
             }
+            reset_session(device, &rx, output, &pending, &index);
             epk_log("USB configured");
         }
         if (pending > 0 && (uint32_t)(now - sent_since) >= TRANSMIT_DEADLINE_MS) {
@@ -199,8 +221,11 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
             pending = index = 0;
         }
 
-        struct pollfd pollfd = {.fd = fd, .events = POLLIN | (pending > 0 ? POLLOUT : 0)};
-        int ready = poll(&pollfd, 1, STATE_POLL_MS);
+        struct pollfd events[] = {
+            {.fd = watch_fd, .events = POLLPRI},
+            {.fd = fd, .events = POLLIN | (pending > 0 ? POLLOUT : 0)}
+        };
+        int ready = poll(events, 2, STATE_POLL_MS);
         if (ready < 0) {
             if (errno == EINTR) continue;
             perror("poll HID gadget");
@@ -208,13 +233,14 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
             break;
         }
         if (!ready || *stop_requested) continue;
-        bool reconnect = pollfd.revents & (POLLERR | POLLHUP);
-        if (pollfd.revents & POLLNVAL) {
+        /* UDC events take priority over HID readiness, even if state is configured again. */
+        bool reconnect = events[0].revents || (events[1].revents & (POLLERR | POLLHUP));
+        if (events[1].revents & POLLNVAL) {
             epk_log("HID descriptor invalid");
             status = 1;
             break;
         }
-        if (!reconnect && (pollfd.revents & POLLIN)) {
+        if (!reconnect && (events[1].revents & POLLIN)) {
             ssize_t amount = read(fd, input, sizeof input);
             if (amount < 0 && !transient(errno)) {
                 reconnect = disconnected_error(errno);
@@ -226,10 +252,17 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
             } else if (amount == 0) {
                 reconnect = true;
             } else if (amount > 0) {
-                if (amount == EPK_REPORT_SIZE) epk_log_report_metadata("OUT", input);
-                if (pending > 0) {
+                online = session_online(watch_fd, state_fd);
+                if (online < 0) {
+                    perror("check UDC state before processing report");
+                    status = 1;
+                    break;
+                }
+                reconnect = !online;
+                if (!reconnect && amount == EPK_REPORT_SIZE) epk_log_report_metadata("OUT", input);
+                if (!reconnect && pending > 0) {
                     epk_log("OUT rejected while IN response pending");
-                } else {
+                } else if (!reconnect) {
                     if (monotonic_ms(&now) != 0) {
                         perror("clock_gettime for report");
                         status = 1;
@@ -246,7 +279,17 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
                 epk_crypto_clear(input, sizeof input);
             }
         }
-        if (!reconnect && (pollfd.revents & POLLOUT) && pending > 0) {
+        bool send = !reconnect && (events[1].revents & POLLOUT) && pending > 0;
+        if (send) {
+            online = session_online(watch_fd, state_fd);
+            if (online < 0) {
+                perror("check UDC state before sending report");
+                status = 1;
+                break;
+            }
+            reconnect = !online;
+        }
+        if (send && !reconnect) {
             uint8_t *frame = output + index * EPK_REPORT_SIZE;
             ssize_t written = write(fd, frame, EPK_REPORT_SIZE);
             if (written == EPK_REPORT_SIZE) {
@@ -269,26 +312,32 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
             }
         }
         if (reconnect) {
+            reset_session(device, &rx, output, &pending, &index);
             status = close_hid(fd) < 0;
             fd = -1;
-            epk_log("HID endpoint disconnected");
-            epk_reset_rx(&rx);
-            epk_crypto_clear(output, sizeof output);
-            pending = index = 0;
-            if (status) break;
-            if (poll(NULL, 0, STATE_POLL_MS) < 0 && errno != EINTR) {
-                perror("poll HID reconnect");
+            epk_log("USB session changed");
+            if (configured(watch_fd) < 0) {
+                perror("read UDC state watch");
                 status = 1;
-                break;
+            }
+            if (!status && !events[0].revents) {
+                struct pollfd watch = {.fd = watch_fd, .events = POLLPRI};
+                if (poll(&watch, 1, STATE_POLL_MS) < 0 && errno != EINTR) {
+                    perror("poll UDC reconnect");
+                    status = 1;
+                }
             }
         }
     }
-    epk_reset_rx(&rx);
+    reset_session(device, &rx, output, &pending, &index);
     epk_crypto_clear(input, sizeof input);
-    epk_crypto_clear(output, sizeof output);
     if (close_hid(fd) < 0) status = 1;
     if (close(state_fd) < 0) {
         perror("close UDC state");
+        status = 1;
+    }
+    if (close(watch_fd) < 0) {
+        perror("close UDC state watch");
         status = 1;
     }
     return status;
