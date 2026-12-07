@@ -99,11 +99,22 @@ check-codec:
 clean:
 	rm -rf "$(BUILD_DIR)/linux-factory0" "$(BUILD_DIR)/linux-factory1" "$(BUILD_DIR)/arm64" \
 		"$(CHECK_BIN)" "$(CHECK_BIN).dSYM" "$(GADGET_CHECK_BIN)" "$(GADGET_CHECK_BIN).dSYM" "$(SANITIZE_BIN)" "$(SANITIZE_BIN).dSYM" \
-		"$(BUILD_DIR)/firmware-host" "$(BUILD_DIR)/mutual-transport" "$(BUILD_DIR)/mutual-transport.dSYM"
+		"$(BUILD_DIR)/firmware-host" "$(BUILD_DIR)/mutual-transport" "$(BUILD_DIR)/mutual-transport.dSYM" \
+		"$(BUILD_DIR)/mutual-test-device.o" "$(BUILD_DIR)/mutual-test-storage.o"
 
 # 合成对端的 HID 测试入口，独立于生产 Linux Gadget 二进制。
 .PHONY: mutual-transport
 mutual-transport: $(BUILD_DIR)/mutual-transport
-$(BUILD_DIR)/mutual-transport: tests/mutual_transport.c tests/mutual_vector_test.h $(CORE) $(HEADERS) Makefile
+MUTUAL_TEST_CORE := $(filter-out src/device/device.c src/storage/storage.c,$(CORE))
+$(BUILD_DIR)/mutual-test-device.o: src/device/device.c $(HEADERS) Makefile
 	mkdir -p "$(@D)"
-	$(COMPILE) tests/mutual_transport.c $(CORE) $(LINK) -o "$@"
+	$(COMPILE) -Dmt_platform_sign=mt_test_real_sign -c "$<" -o "$@"
+
+$(BUILD_DIR)/mutual-test-storage.o: src/storage/storage.c $(HEADERS) Makefile
+	mkdir -p "$(@D)"
+	$(COMPILE) -Depk_storage_read=mt_test_real_storage_read -c "$<" -o "$@"
+
+$(BUILD_DIR)/mutual-transport: tests/mutual_transport.c tests/mutual_vector_test.h $(MUTUAL_TEST_CORE) \
+                             $(BUILD_DIR)/mutual-test-device.o $(BUILD_DIR)/mutual-test-storage.o $(HEADERS) Makefile
+	mkdir -p "$(@D)"
+	$(COMPILE) $(filter %.c %.o,$^) $(LINK) -o "$@"

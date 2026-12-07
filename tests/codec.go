@@ -182,8 +182,8 @@ func keyFrames(kind, seq uint8, tlvs ...protocol.TLV) [][]byte {
 type keyExchange func([][]byte, int) (protocol.Frame, []byte)
 
 func checkKeyGates(send keyExchange, expectRealPoint bool) {
-	const signReq, signResp, digestTLV, signatureTLV = 0x0b, 0x0c, 0x41, 0x42
-	const pinNotSet, pinLocked, badParam = 0x0c, 0x0b, 0x07
+	const signReq, digestTLV = 0x0b, 0x41
+	const pinNotSet, pinLocked, badParam, disabled = 0x0c, 0x0b, 0x07, 0x06
 	read, err := protocol.NewReadPublicKeyRequest(20)
 	check(err)
 	slot := protocol.TLV{Type: protocol.TLVKeySlot, Value: []byte{0, 0}}
@@ -238,9 +238,7 @@ func checkKeyGates(send keyExchange, expectRealPoint bool) {
 	}
 	assert(frame.MsgType == protocol.MsgReadKeyResp && len(msg) == 67 &&
 		bytes.Equal(msg[:3], []byte{protocol.TLVPublicKey, 64, 0}), "invalid 64-byte public key TLV")
-	frame, msg = send(sign, 2)
-	assert(frame.MsgType == signResp && len(msg) == 67 &&
-		bytes.Equal(msg[:3], []byte{signatureTLV, 64, 0}), "invalid 64-byte signature TLV")
+	assertError(sign, disabled)
 
 	wrong, err := protocol.NewPinVerifyRequest(29, salt, iter, bytes.Repeat([]byte{0x22}, 32))
 	check(err)

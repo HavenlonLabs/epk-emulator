@@ -13,6 +13,7 @@ enum {
     TAG_NONCE, TAG_TX, TAG_CHALLENGE, TAG_TIME, TAG_PURPOSE, TAG_ENVELOPE, TAG_KEY_FPR,
     TAG_SIGNATURE = 0x42
 };
+enum { BIND_BEGIN_RESPONSE_SIZE = 106, BIND_RECEIPT_RESPONSE_SIZE = 110 };
 
 enum { REC_MAGIC = 0, REC_VERSION = 4, REC_STATE = 5, REC_GENERATION = 8,
        REC_EXECUTOR = 12, REC_ID = 30, REC_KEY = 46, REC_FPR = 110,
@@ -129,6 +130,28 @@ uint8_t mt_legacy_gate(void *device)
     return state == MT_BOUND ? MT_DISABLED : MT_STORAGE;
 }
 
+static const char *binding_serial(void *device)
+{
+    const char *serial = mt_platform_serial(device);
+    return serial && strlen(serial) == MT_SERIAL_SIZE && valid_serial((const uint8_t *)serial)
+        ? serial : NULL;
+}
+
+/* 用同一编排重建首绑原文，供 Begin 签名及回执前的记录匹配。 */
+static bool binding_legacy(const struct mt_bind_context *binding, const uint8_t executor[18],
+                           const char *serial, const uint8_t key[64], uint8_t digest[32])
+{
+    uint8_t input[180] = "HAVENLON-EPK-BINDING";
+    input[21] = input[22] = input[23] = MT_VERSION;
+    memcpy(input + 24, executor, 18);
+    memcpy(input + 42, serial, 18);
+    memcpy(input + 60, key, 64);
+    memcpy(input + 124, binding->tx, 16);
+    memcpy(input + 140, binding->challenge, 32);
+    memcpy(input + 172, binding->time, 8);
+    return mt_sha256(input, sizeof input, digest);
+}
+
 /* 绑定 Begin 嵌入 S02-A 事务。仅空记录可生成原有 ESM Commit 的规范证明。
  * 已登记的重试只能获取新 nonce，并须证明完全相同的记录。 */
 static uint8_t bind_begin(void *device, struct mt_session *session, struct cursor c,
@@ -151,29 +174,25 @@ static uint8_t bind_begin(void *device, struct mt_session *session, struct curso
     if (state != MT_EMPTY && state != MT_BOUND && state != MT_STAGED) return MT_STORAGE;
     if (state != MT_EMPTY && memcmp(record.executor, executor, 18) != 0) return MT_CONFLICT;
 
-    uint8_t input[180] = "HAVENLON-EPK-BINDING";
-    input[21] = input[22] = input[23] = 1;
-    memcpy(input + 24, executor, 18);
-    const char *serial = mt_platform_serial(device);
-    if (!serial || strlen(serial) != MT_SERIAL_SIZE || !valid_serial((const uint8_t *)serial) ||
-        !mt_platform_public(device, input + 60)) return MT_INTERNAL;
-    memcpy(input + 42, serial, 18);
-    memcpy(input + 124, tx, 16);
-    memcpy(input + 140, challenge, 32);
-    memcpy(input + 172, time, 8);
-    uint8_t *digest = session->context.binding.digest;
-    if (!mt_sha256(input, sizeof input, digest)) return MT_INTERNAL;
-    if (state != MT_EMPTY && memcmp(record.binding_digest, digest, 32) != 0) return MT_CONFLICT;
+    struct mt_bind_context *binding = &session->context.binding;
+    memcpy(binding->executor, executor, 18);
+    memcpy(binding->tx, tx, 16);
+    memcpy(binding->challenge, challenge, 32);
+    memcpy(binding->time, time, 8);
+    uint8_t key[64];
+    const char *serial = binding_serial(device);
+    if (!serial || !mt_platform_public(device, key) ||
+        !binding_legacy(binding, executor, serial, key, binding->digest)) return MT_INTERNAL;
+    if (state != MT_EMPTY && memcmp(record.binding_digest, binding->digest, 32) != 0) return MT_CONFLICT;
 
     if (!mt_platform_random(device, session->nonce) || !nonzero(session->nonce, 32)) return MT_INTERNAL;
     emit(out, size, TAG_NONCE, session->nonce, 32);
     if (state == MT_EMPTY) {
         uint8_t sig[64];
         if (!mt_platform_live(device)) return MT_PIN_LOCKED;
-        if (!mt_platform_sign(device, digest, sig)) return MT_INTERNAL;
+        if (!mt_platform_sign(device, binding->digest, sig)) return MT_INTERNAL;
         emit(out, size, TAG_SIGNATURE, sig, 64);
     }
-    memcpy(session->context.binding.executor, executor, 18);
     session->phase = MT_BIND_PENDING;
     session->issued = now;
     return MT_OK;
@@ -194,6 +213,39 @@ static bool valid_signature(const uint8_t sig[64])
 static uint8_t proof_result(int result)
 {
     return result == 1 ? MT_OK : (result == 0 ? MT_PROOF : MT_INTERNAL);
+}
+
+/* ESM 按自己已认证的记录重建 B。本端用已提交记录和通过 S02-A 摘要匹配的上下文重建同一原文。 */
+static uint8_t bind_receipt(void *device, const struct mt_bind_context *binding,
+                            const struct mt_record *record, uint8_t *out, uint16_t *size)
+{
+    static const char domain[] = "HAVENLON-EPK-BIND-CONFIRM";
+    uint8_t input[sizeof domain + 205], key[64], digest[32], sig[64];
+    const char *serial = binding_serial(device);
+    if (!serial || !mt_platform_public(device, key) ||
+        !binding_legacy(binding, record->executor, serial, key, digest)) return MT_INTERNAL;
+    if (memcmp(record->binding_digest, digest, sizeof digest)) return MT_CONFLICT;
+
+    memcpy(input, domain, sizeof domain);
+    uint8_t *fields = input + sizeof domain;
+    fields[0] = MT_VERSION;
+    memcpy(fields + 1, record->executor, 18);
+    memcpy(fields + 19, serial, 18);
+    memcpy(fields + 37, record->id, 16);
+    memcpy(fields + 53, binding->tx, 16);
+    memcpy(fields + 69, binding->challenge, 32);
+    memcpy(fields + 101, binding->time, 8);
+    if (!mt_sha256(key, sizeof key, fields + 109)) return MT_INTERNAL;
+    memcpy(fields + 141, record->key, 64);
+    if (!mt_sha256(input, sizeof input, digest)) return MT_INTERNAL;
+
+    if (!mt_platform_live(device)) return MT_PIN_LOCKED;
+    if (!mt_platform_sign(device, digest, sig) || !valid_signature(sig)) return MT_INTERNAL;
+    const uint8_t bound = MT_BOUND;
+    emit(out, size, TAG_STATE, &bound, 1);
+    emit(out, size, TAG_FPR, record->fingerprint, 32);
+    emit(out, size, TAG_SIGNATURE, sig, 64);
+    return MT_OK;
 }
 
 /* 登记须持有候选 ESM 私钥，签署经 EPK 重建的 S02-A 原文摘要及 ESM 提交结果。 */
@@ -246,10 +298,11 @@ static uint8_t bind_register(void *device, struct mt_session *session, struct cu
     }
     if (state != MT_BOUND && !mt_platform_commit(device, &record)) return MT_STORAGE;
 
-    const uint8_t bound = MT_BOUND;
-    emit(out, size, TAG_STATE, &bound, 1);
-    emit(out, size, TAG_FPR, record.fingerprint, 32);
-    return MT_OK;
+    /* 即使提交函数已回读，也从存储边界取得用于签名的完整记录。重试不写介质。 */
+    struct mt_record confirmed;
+    if (mt_platform_load(device, &confirmed) != MT_BOUND || memcmp(&record, &confirmed, sizeof record))
+        return MT_STORAGE;
+    return bind_receipt(device, &session->context.binding, &confirmed, out, size);
 }
 
 /* 导入三步均重复验证用途、Executor 和 Binding ID。 */
@@ -422,8 +475,9 @@ uint8_t mt_command(void *device, struct mt_session *session, uint8_t type,
     mt_expire(session, now);
     if (type == MT_BIND_BEGIN || type == MT_IMPORT_BEGIN) mt_cancel(session);
     if (version && *version == MT_VERSION) {
-        /* 最大成功返回 106 B。两端均提供完整 HID 消息容量。 */
-        if (capacity < 106) status = MT_OVERFLOW;
+        /* 登记回执是 110 B，其他指令沿用当前的容量门槛。 */
+        uint16_t required = type == MT_REGISTER ? BIND_RECEIPT_RESPONSE_SIZE : BIND_BEGIN_RESPONSE_SIZE;
+        if (capacity < required) status = MT_OVERFLOW;
         else {
             emit(out, size, TAG_VERSION, version, 1);
             switch (type) {

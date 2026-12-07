@@ -6,9 +6,6 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <openssl/core_names.h>
-#include <openssl/ecdsa.h>
-#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -180,42 +177,6 @@ static void expect_protected_locked(struct fixture *fixture)
     expect_error(&reply, EPK_ERROR_RESP, EPK_READ_KEY_REQ, EPK_ERR_PIN_LOCKED);
     sign_command(fixture, &reply);
     expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_PIN_LOCKED);
-}
-
-static void check_signature(const uint8_t *raw_key, const uint8_t *raw_signature)
-{
-    uint8_t digest[EPK_DIGEST_SIZE] = {
-        0xBA, 0x78, 0x16, 0xBF, 0x8F, 0x01, 0xCF, 0xEA, 0x41, 0x41, 0x40, 0xDE, 0x5D, 0xAE, 0x22, 0x23,
-        0xB0, 0x03, 0x61, 0xA3, 0x96, 0x17, 0x7A, 0x9C, 0xB4, 0x10, 0xFF, 0x61, 0xF2, 0x00, 0x15, 0xAD
-    };
-    uint8_t point[1 + EPK_PUBLIC_SIZE] = {4};
-    memcpy(point + 1, raw_key, EPK_PUBLIC_SIZE);
-    OSSL_PARAM params[] = {
-        OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, "prime256v1", 0),
-        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, point, sizeof point),
-        OSSL_PARAM_construct_end()
-    };
-    EVP_PKEY_CTX *builder = EVP_PKEY_CTX_new_from_name(NULL, "EC", NULL);
-    EVP_PKEY *pub = NULL;
-    assert(builder && EVP_PKEY_fromdata_init(builder) == 1 &&
-           EVP_PKEY_fromdata(builder, &pub, EVP_PKEY_PUBLIC_KEY, params) == 1);
-    ECDSA_SIG *signature = ECDSA_SIG_new();
-    BIGNUM *r = BN_bin2bn(raw_signature, EPK_SIGNATURE_SIZE / 2, NULL);
-    BIGNUM *s = BN_bin2bn(raw_signature + EPK_SIGNATURE_SIZE / 2, EPK_SIGNATURE_SIZE / 2, NULL);
-    assert(signature && r && s && ECDSA_SIG_set0(signature, r, s) == 1);
-    uint8_t *der = NULL;
-    int length = i2d_ECDSA_SIG(signature, &der);
-    EVP_PKEY_CTX *context = EVP_PKEY_CTX_new_from_pkey(NULL, pub, NULL);
-    assert(length > 0 && der && context && EVP_PKEY_verify_init(context) == 1 &&
-           EVP_PKEY_CTX_set_signature_md(context, EVP_sha256()) == 1);
-    assert(EVP_PKEY_verify(context, der, (size_t)length, digest, sizeof digest) == 1);
-    digest[0] ^= 1;
-    assert(EVP_PKEY_verify(context, der, (size_t)length, digest, sizeof digest) == 0);
-    EVP_PKEY_CTX_free(context);
-    OPENSSL_free(der);
-    ECDSA_SIG_free(signature);
-    EVP_PKEY_free(pub);
-    EVP_PKEY_CTX_free(builder);
 }
 
 static void check_crypto(void)
@@ -434,13 +395,12 @@ int main(int argc, char **argv)
     expect_verify(&reply, EPK_VERIFY_OK, 0);
     get_public(&fixture, original);
     sign_command(&fixture, &reply);
-    expect_ok(&reply, EPK_SIGN_RESP);
-    check_signature(original, field(&reply, EPK_TLV_SIGNATURE, EPK_SIGNATURE_SIZE).value);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_UNSUPPORTED);
     epk_device_lock(fixture.device);
     expect_protected_locked(&fixture);
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, initial_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_OK, 0);
-    puts("PASS production-mode GEN_KEY gate, READ_KEY gate, P-256 raw X/Y and raw R/S prehashed signature");
+    puts("PASS production-mode GEN_KEY, PIN-gated READ_KEY and closed arbitrary signing");
 
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &blank, initial_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_PARAMETERS, 0);
@@ -534,8 +494,7 @@ int main(int argc, char **argv)
     get_public(&fixture, after);
     assert(memcmp(original, after, sizeof original) == 0);
     sign_command(&fixture, &reply);
-    expect_ok(&reply, EPK_SIGN_RESP);
-    check_signature(original, field(&reply, EPK_TLV_SIGNATURE, EPK_SIGNATURE_SIZE).value);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_UNSUPPORTED);
     struct stat st;
     assert(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600);
     assert(chmod(path, 0644) == 0);
@@ -550,10 +509,10 @@ int main(int argc, char **argv)
     key_request(&fixture, EPK_READ_KEY_REQ, &reply);
     expect_error(&reply, EPK_ERROR_RESP, EPK_READ_KEY_REQ, EPK_ERR_INTERNAL);
     sign_command(&fixture, &reply);
-    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_INTERNAL);
+    expect_error(&reply, EPK_ERROR_RESP, EPK_SIGN_REQ, EPK_ERR_UNSUPPORTED);
     assert(chmod(path, 0600) == 0);
     epk_device_close(fixture.device);
     cleanup_directory(directory);
-    puts("PASS factory GEN_KEY/sign and permission failure does not map to PIN unset");
+    puts("PASS factory GEN_KEY, closed arbitrary signing and permission error mapping");
     return 0;
 }

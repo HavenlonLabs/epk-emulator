@@ -63,21 +63,13 @@ static enum epk_error key_error(enum epk_key_status status)
     }
 }
 
-static int hex_nibble(uint8_t byte)
-{
-    if (byte >= '0' && byte <= '9') return byte - '0';
-    if (byte >= 'A' && byte <= 'F') return byte - 'A' + 10;
-    if (byte >= 'a' && byte <= 'f') return byte - 'a' + 10;
-    return -1;
-}
-
-static bool digest_from_hex(const uint8_t *hex, uint8_t *digest)
+/* 旧请求仍检查格式，摘要不进入签名实现。 */
+static bool valid_legacy_digest(const uint8_t *hex)
 {
     if (!hex) return false;
-    for (size_t i = 0; i < EPK_DIGEST_SIZE; i++) {
-        int high = hex_nibble(hex[2 * i]), low = hex_nibble(hex[2 * i + 1]);
-        if (high < 0 || low < 0) return false;
-        digest[i] = (uint8_t)(high * 16 + low);
+    for (size_t i = 0; i < 2 * EPK_DIGEST_SIZE; i++) {
+        uint8_t c = hex[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) return false;
     }
     return true;
 }
@@ -94,20 +86,9 @@ static enum epk_error key_command(struct epk_device *device, const struct epk_me
         if (msg->length != 2 * EPK_TLV_HEADER_SIZE + sizeof(uint16_t) + 2 * EPK_DIGEST_SIZE) {
             return EPK_ERR_PARAM;
         }
-        uint8_t digest[EPK_DIGEST_SIZE];
-        uint8_t signature[EPK_SIGNATURE_SIZE];
         const uint8_t *hex = required_tlv(msg, EPK_TLV_DIGEST_HEX, 2 * EPK_DIGEST_SIZE);
-        if (!digest_from_hex(hex, digest)) return EPK_ERR_PARAM;
-        enum epk_error result = key_error(epk_device_sign(device, digest, signature));
-        epk_crypto_clear(digest, sizeof digest);
-        if (result == EPK_OK) {
-            *type = EPK_SIGN_RESP;
-            if (!epk_tlv_append(payload, size, EPK_TLV_SIGNATURE, signature, sizeof signature)) {
-                result = EPK_ERR_INTERNAL;
-            }
-        }
-        epk_crypto_clear(signature, sizeof signature);
-        return result;
+        if (!valid_legacy_digest(hex)) return EPK_ERR_PARAM;
+        return key_error(epk_device_legacy_sign_status(device));
     }
 
     uint8_t key[EPK_PUBLIC_SIZE];

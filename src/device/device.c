@@ -242,12 +242,11 @@ enum epk_key_status epk_device_public_key(struct epk_device *device, bool regene
     return mt_platform_public(device, out) ? EPK_KEY_OK : EPK_KEY_ERROR;
 }
 
-enum epk_key_status epk_device_sign(struct epk_device *device, const uint8_t *digest, uint8_t *out)
+/* 空记录也禁止用身份密钥签署主机摘要，避免绕过登记直接生成确认签名。 */
+enum epk_key_status epk_device_legacy_sign_status(struct epk_device *device)
 {
     if (!epk_pin_unlocked(device->pin)) return EPK_KEY_LOCKED;
-    uint8_t gate = mt_legacy_gate(device);
-    if (gate != MT_OK) return gate == MT_DISABLED ? EPK_KEY_DENIED : EPK_KEY_TRUST_STORAGE;
-    return mt_platform_sign(device, digest, out) ? EPK_KEY_OK : EPK_KEY_ERROR;
+    return mt_legacy_gate(device) == MT_STORAGE ? EPK_KEY_TRUST_STORAGE : EPK_KEY_DENIED;
 }
 
 /* 每个模拟设备拥有自己的唯一 RAM 槽。传输层锁定时同步清空。 */

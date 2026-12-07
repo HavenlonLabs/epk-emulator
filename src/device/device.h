@@ -19,6 +19,6 @@ enum epk_pin_status epk_device_pin_modify(struct epk_device *device, const struc
 
 enum epk_key_status { EPK_KEY_OK, EPK_KEY_ERROR, EPK_KEY_NO_PIN, EPK_KEY_LOCKED, EPK_KEY_DENIED, EPK_KEY_TRUST_STORAGE };
 enum epk_key_status epk_device_public_key(struct epk_device *device, bool regenerate, uint8_t *out);
-enum epk_key_status epk_device_sign(struct epk_device *device, const uint8_t *digest, uint8_t *out);
+enum epk_key_status epk_device_legacy_sign_status(struct epk_device *device);
 
 #endif

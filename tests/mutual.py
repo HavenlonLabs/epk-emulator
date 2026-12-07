@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
@@ -22,6 +23,7 @@ EXEC, BID, TX, CHAL = (V[key] for key in ("executor", "binding_id", "tx", "chall
 KEY, TEMP, TEMP_FPR = (V[key] for key in ("esm_public", "temporary_public", "temporary_fingerprint"))
 TIME = (1796567200).to_bytes(8, "big")
 VERSION = b"\x01"
+CONFIRM_DOMAIN = b"HAVENLON-EPK-BIND-CONFIRM\0"
 PIN = b"\x11" * 32
 WRONG = b"\x22" * 32
 QUERY, BIND, REGISTER, VERIFY, SIGN, IMPORT = (0x17, 0x19, 0x1B, 0x1D, 0x1F, 0x21)
@@ -94,6 +96,10 @@ class Device:
         self.proc.stdin.write(bytes([255, code]) + struct.pack("<I", value) + bytes(58))
         assert self.read(1) == b"\xff"
 
+    def sign_calls(self):
+        self.control(10)
+        return self.read(1)[0]
+
     def advance(self, ms):
         self.now = (self.now + ms) % (1 << 32)
         self.control(2, self.now)
@@ -131,6 +137,8 @@ class Device:
                 assert len(payload) == total and frame[6] == index
                 break
         fields = decode(payload)
+        if command == REGISTER and error is None:
+            assert len(payload) == 110 and index == 3
         if error is not None:
             assert fields == {0xF0: bytes([error]), 0xF1: bytes([command])}, (command, error, fields)
         return fields
@@ -153,26 +161,19 @@ class Device:
                 assert reply[0x57] == bytes([i if i < 10 else 0])
             self.advance(10000)
 
-    def ecdsa_output(self, raw_key, digest, output):
-        if self.firmware:
-            assert output == digest * 2
-        else:
-            verify_signature(raw_key, digest, output)
-
-
 def version():
     return tlv(0x60, VERSION)
 
 
-def bind_request(executor=EXEC):
-    return version() + tlv(0x62, executor) + tlv(0x68, TX) + tlv(0x69, CHAL) + tlv(0x6A, TIME)
+def bind_request(executor=EXEC, tx=TX, challenge=CHAL, bound_at=TIME):
+    return version() + tlv(0x62, executor) + tlv(0x68, tx) + tlv(0x69, challenge) + tlv(0x6A, bound_at)
 
 
 def bind_digest(device):
     pub = device.request(9, tlv(0x31, b"\0\0"))[0x32]
     serial = device.request(3)[0x11]
     legacy = b"HAVENLON-EPK-BINDING\0\x01\x01\x01" + EXEC + serial + pub + TX + CHAL + TIME
-    return pub, sha(legacy)
+    return pub, serial, sha(legacy)
 
 
 def registration(nonce, digest, key=KEY, binding=BID, wrong=False):
@@ -221,27 +222,77 @@ def begin(device, *, local_only=False):
     return response
 
 
+def confirmation_context(public, serial):
+    # ESM registration_fields 的 205 字节布局。从独立的对端上下文重建。
+    return VERSION + EXEC + serial + BID + TX + CHAL + TIME + sha(public) + KEY
+
+
+def check_receipt(fields, public, serial):
+    assert list(fields) == [0x60, 0x61, 0x63, 0x42]
+    assert fields[0x60] == fields[0x61] == VERSION
+    assert fields[0x63] == sha(KEY)
+    signature = fields[0x42]
+    assert len(signature) == 64
+    context = confirmation_context(public, serial)
+    assert len(context) == 205
+    verify_signature(public, sha(CONFIRM_DOMAIN + context), signature)
+    for offset in (0, 1, 19, 37, 53, 69, 101, 109, 141):
+        try:
+            verify_signature(public, sha(CONFIRM_DOMAIN + mutate(context, offset)), signature)
+        except InvalidSignature:
+            continue
+        raise AssertionError(f"modified receipt context accepted at offset {offset}")
+    return {"bindingContext": context.hex(), "epkRawKey": public.hex(),
+            "epkConfirmSignature": signature.hex()}
+
+
+def first_registration(device, readback_error):
+    status(device)
+    device.pin(setup=True)
+    public, serial, digest = bind_digest(device)
+    request = registration(begin(device)[0x67], digest)
+    if readback_error:
+        count = device.sign_calls()
+        device.control(11)
+        device.request(REGISTER, request, 0x11)
+        assert device.sign_calls() == count
+        status(device, bound=True)
+        device.request(REGISTER, request, 0x10)
+        request = registration(begin(device, local_only=True)[0x67], digest)
+    receipt = check_receipt(device.request(REGISTER, request), public, serial)
+    status(device, bound=True)
+    return receipt
+
+
 def exercise(device, enabled):
     status(device)
     device.request(QUERY, version() * 2, 7)
     device.request(BIND, bind_request(), 0x0C)
+    device.request(REGISTER, registration(bytes(32), bytes(32)), 0x0C)
     device.pin(setup=True)
-    pub, digest = bind_digest(device)
-    device.ecdsa_output(pub, digest, device.request(0x0B, legacy_request(digest))[0x42])
+    pub, serial, digest = bind_digest(device)
+    device.request(REGISTER, registration(bytes(32), digest), 0x10)
+    count = device.sign_calls()
+    forged = sha(CONFIRM_DOMAIN + confirmation_context(pub, serial))
+    device.request(0x0B, legacy_request(forged), 6)
+    assert device.sign_calls() == count
+    print("PASS unbound, PIN-unlocked device rejects a caller-supplied confirmation digest")
 
     response = begin(device)
-    device.ecdsa_output(pub, digest, response[0x42])
+    verify_signature(pub, digest, response[0x42])
     device.request(REGISTER, registration(response[0x67], digest, key=bytes(64)), 7)
     device.request(REGISTER, registration(begin(device)[0x67], digest, wrong=True), 0x0F)
     nonce = begin(device)[0x67]
 
     # Interrupt the physical commit or its atomic-file predecessor.
     before = registration(nonce, digest)
+    count = device.sign_calls()
     if device.firmware:
         device.control(5, 207)  # complete record body and only half of commit marker
     else:
         (device.directory / ".atomic-write").mkdir()
     device.request(REGISTER, before, 0x11)
+    assert device.sign_calls() == count
     if device.firmware:
         device.control(6)
         device.control(3)
@@ -252,17 +303,38 @@ def exercise(device, enabled):
         (device.directory / ".atomic-write").rmdir()
         status(device)
     response = begin(device, local_only=device.firmware)
-    receipt = device.request(REGISTER, registration(response[0x67], digest))
-    assert receipt == {0x60: VERSION, 0x61: VERSION, 0x63: V["esm_fingerprint"]}
+    count = device.sign_calls()
+    device.control(9, 1)
+    attempt = registration(response[0x67], digest)
+    device.request(REGISTER, attempt, 0x08)
+    device.control(9, 0)
+    assert device.sign_calls() == (count + 1) % 256
     status(device, bound=True)
-    print("PASS empty query, PIN gate, constrained S02-A proof, invalid point/proof and commit interruption")
+    device.request(REGISTER, attempt, 0x10)
 
-    device.request(REGISTER, registration(response[0x67], digest), 0x10)
+    # 已发布记录以禁止写入的存储运行两次，模拟签名恢复以及 HDC 未保存成功回执。
+    if device.firmware:
+        device.control(5, 0)
+    else:
+        (device.directory / ".atomic-write").mkdir()
     response = begin(device, local_only=True)
-    same = device.request(REGISTER, registration(response[0x67], digest))
-    assert same == receipt
+    check_receipt(device.request(REGISTER, registration(response[0x67], digest)), pub, serial)
+    response = begin(device, local_only=True)
+    check_receipt(device.request(REGISTER, registration(response[0x67], digest)), pub, serial)
+    if device.firmware:
+        device.control(6)
+    else:
+        (device.directory / ".atomic-write").rmdir()
+    print("PASS durable failure signs nothing; post-commit signing failure and discarded response recover without writes")
+
     device.request(BIND, bind_request(b"0123456789ABCDEFAE"), 0x0D)
+    device.request(BIND, bind_request(tx=mutate(TX)), 0x0D)
+    device.request(BIND, bind_request(challenge=mutate(CHAL)), 0x0D)
+    device.request(BIND, bind_request(bound_at=mutate(TIME, 7)), 0x0D)
+    count = device.sign_calls()
+    device.request(REGISTER, registration(begin(device, local_only=True)[0x67], digest, binding=mutate(BID)), 0x0D)
     device.request(REGISTER, registration(begin(device, local_only=True)[0x67], digest, key=TEMP), 0x0D)
+    assert device.sign_calls() == count
     device.request(0x0B, legacy_request(digest), 6)
     if not device.firmware:
         temp = device.directory / ".atomic-write"
@@ -272,9 +344,14 @@ def exercise(device, enabled):
         assert not temp.exists()
     status(device, bound=True)
     device.request(0x0B, legacy_request(digest), 0x0B)
+    device.request(REGISTER, registration(response[0x67], digest), 0x0B)
     device.pin()
     device.request(0x0B, legacy_request(digest), 6)
-    print("PASS idempotent receipt, second Executor and replacement key rejected, restart and SIG_MSG gate")
+    device.request(REGISTER, registration(response[0x67], digest), 0x10)
+    response = begin(device, local_only=True)
+    recovered = check_receipt(device.request(REGISTER, registration(response[0x67], digest)), pub, serial)
+    assert bind_digest(device) == (pub, serial, digest)
+    print("PASS restart receipt, same Slot 0, context tamper and second binding rejected, SIG_MSG gate")
 
     get_nonce = lambda: device.request(IMPORT, import_context())[0x67]
     verified = lambda nonce: device.request(VERIFY, verify_request(nonce))
@@ -314,7 +391,7 @@ def exercise(device, enabled):
     auth_digest = sha(b"HAVENLON-EPK-IMPORT-AUTH\0" + import_prefix(nonce) + TEMP_FPR + V["envelope_hash"])
     device.request(0x0B, legacy_request(auth_digest), 6)
     if enabled:
-        device.ecdsa_output(pub, auth_digest, device.request(SIGN, request)[0x42])
+        verify_signature(pub, auth_digest, device.request(SIGN, request)[0x42])
     else:
         device.request(SIGN, request, 6)
     device.request(SIGN, request, 0x10)
@@ -362,7 +439,7 @@ def exercise(device, enabled):
     status(device)
     device.request(0x09, tlv(0x31, b"\0\0"), 0x0C)
     device.pin(setup=True)
-    new_pub, _ = bind_digest(device)
+    new_pub, _, _ = bind_digest(device)
     assert new_pub != pub
     print("PASS corrupt record rejects authorization, PIN threshold reset and old trust removed")
 
@@ -378,6 +455,7 @@ def exercise(device, enabled):
         device.pin(setup=True)
         assert bind_digest(device)[0] != new_pub
         print("PASS process recovery after atomic RESETTING publish closes old Slot 0 use")
+    return recovered
 
 
 def main():
@@ -385,17 +463,27 @@ def main():
     parser.add_argument("transport")
     parser.add_argument("--firmware", action="store_true")
     parser.add_argument("--enabled", action="store_true")
+    parser.add_argument("--receipt-out", type=Path)
     args = parser.parse_args()
     for label, key in (("legacy", "epk_public"), ("register", "esm_public"),
                        ("verify", "esm_public"), ("authorization", "epk_public")):
         assert sha(V[label + "_preimage"]) == V[label + "_digest"]
         verify_signature(V[key], V[label + "_digest"], V[label + "_signature"])
-    with tempfile.TemporaryDirectory(prefix="epk-mutual-") as directory:
-        device = Device(args.transport, args.firmware, directory)
-        try:
-            exercise(device, args.enabled)
-        finally:
-            device.close()
+    assert sha(CONFIRM_DOMAIN + V["esm_confirm_context"]) == V["esm_confirm_digest"]
+    verify_signature(V["esm_confirm_epk_public"], V["esm_confirm_digest"], V["esm_confirm_signature"])
+    results = {}
+    for name, check in (("normal", lambda d: first_registration(d, False)),
+                        ("readback_retry", lambda d: first_registration(d, True)),
+                        ("restart_retry", lambda d: exercise(d, args.enabled))):
+        with tempfile.TemporaryDirectory(prefix="epk-mutual-") as directory:
+            device = Device(args.transport, args.firmware, directory)
+            try:
+                results[name] = check(device)
+            finally:
+                device.close()
+        print(f"PASS {name} receipt independently verifies and rejects modified context")
+    if args.receipt_out:
+        args.receipt_out.write_text(json.dumps(results, indent=2) + "\n")
     print("PASS fixed vectors and full synthetic HID exchange")
 
 

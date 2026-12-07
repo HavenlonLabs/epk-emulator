@@ -28,17 +28,23 @@ struct mt_record {
     uint8_t binding_digest[32]; /* S02-A 首次绑定原文摘要 */
 };
 
-/* 单个槽位的阶段 及 nonce 共同约束 USB/PIN 生命周期，由平台在锁定时清空。 */
+/* 首绑上下文只保存在当前会话，重试时须重新匹配持久记录的 S02-A 摘要。 */
+struct mt_bind_context {
+    uint8_t executor[18];
+    uint8_t tx[16];
+    uint8_t challenge[32];
+    uint8_t time[8];
+    uint8_t digest[32];
+};
+
+/* 单个槽位的阶段和 nonce 共同约束 USB/PIN 生命周期，由平台在锁定时清空。 */
 enum mt_phase { MT_IDLE, MT_BIND_PENDING, MT_IMPORT_PENDING, MT_VERIFIED };
 struct mt_session {
     enum mt_phase phase;
     uint32_t issued;
     uint8_t nonce[32];
     union {
-        struct {
-            uint8_t executor[18];
-            uint8_t digest[32];
-        } binding;
+        struct mt_bind_context binding;
         struct {
             uint8_t generation[4];
             uint8_t executor[18];
