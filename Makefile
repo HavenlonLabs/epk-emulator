@@ -15,7 +15,7 @@ endif
 endif
 
 BUILD_DIR ?= build
-CORE := src/protocol/protocol.c src/device/commands.c src/device/device.c \
+CORE := src/protocol/protocol.c src/protocol/epk_mutual.c src/device/commands.c src/device/device.c \
         src/security/crypto.c src/security/pin.c src/storage/storage.c
 GADGET := src/main.c src/transport/linux_gadget.c
 HEADERS := $(wildcard include/*.h src/*/*.h)
@@ -99,4 +99,11 @@ check-codec:
 clean:
 	rm -rf "$(BUILD_DIR)/linux-factory0" "$(BUILD_DIR)/linux-factory1" "$(BUILD_DIR)/arm64" \
 		"$(CHECK_BIN)" "$(CHECK_BIN).dSYM" "$(GADGET_CHECK_BIN)" "$(GADGET_CHECK_BIN).dSYM" "$(SANITIZE_BIN)" "$(SANITIZE_BIN).dSYM" \
-		"$(BUILD_DIR)/firmware-host"
+		"$(BUILD_DIR)/firmware-host" "$(BUILD_DIR)/mutual-transport" "$(BUILD_DIR)/mutual-transport.dSYM"
+
+# 合成对端的 HID 测试入口，独立于生产 Linux Gadget 二进制。
+.PHONY: mutual-transport
+mutual-transport: $(BUILD_DIR)/mutual-transport
+$(BUILD_DIR)/mutual-transport: tests/mutual_transport.c tests/mutual_vector_test.h $(CORE) $(HEADERS) Makefile
+	mkdir -p "$(@D)"
+	$(COMPILE) tests/mutual_transport.c $(CORE) $(LINK) -o "$@"

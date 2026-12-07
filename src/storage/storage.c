@@ -26,7 +26,8 @@ struct epk_storage {
 static const char *const files[] = {
     [EPK_STORE_UID] = "device-uid",
     [EPK_STORE_SLOT_ZERO] = "slot0.der",
-    [EPK_STORE_PIN] = "pin-record"
+    [EPK_STORE_PIN] = "pin-record",
+    [EPK_STORE_ESM_BINDING] = "esm-binding.v1"
 };
 static const char temporary[] = ".atomic-write";
 

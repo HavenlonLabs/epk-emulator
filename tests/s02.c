@@ -366,7 +366,7 @@ static size_t read_test_record(const char *path, uint8_t *bytes, size_t max)
 
 static void cleanup_directory(const char *directory)
 {
-    static const char *const files[] = {".lock", "device-uid", "slot0.der", "pin-record", ".atomic-write"};
+    static const char *const files[] = {".lock", "device-uid", "slot0.der", "pin-record", "esm-binding.v1", ".atomic-write"};
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
         char path[512];
         int size = snprintf(path, sizeof path, "%s/%s", directory, files[i]);

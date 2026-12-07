@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "../device/device.h"
 #include "gadget.h"
 
 #include "crypto.h"
@@ -216,6 +217,9 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
         }
         if (pending > 0 && (uint32_t)(now - sent_since) >= TRANSMIT_DEADLINE_MS) {
             epk_log("HID IN deadline expired; discard pending response");
+            /* 敏感响应无法送达时撤销该响应创建的事务。 */
+            if (mt_is_message(output[index * EPK_REPORT_SIZE + EPK_TYPE_OFFSET]))
+                mt_cancel(epk_device_mutual_session(device));
             epk_crypto_clear(output, sizeof output);
             epk_reset_rx(&rx);
             pending = index = 0;
@@ -261,6 +265,8 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
                 reconnect = !online;
                 if (!reconnect && amount == EPK_REPORT_SIZE) epk_log_report_metadata("OUT", input);
                 if (!reconnect && pending > 0) {
+                    if (amount == EPK_REPORT_SIZE && mt_is_message(input[EPK_TYPE_OFFSET]))
+                        mt_cancel(epk_device_mutual_session(device));
                     epk_log("OUT rejected while IN response pending");
                 } else if (!reconnect) {
                     if (monotonic_ms(&now) != 0) {

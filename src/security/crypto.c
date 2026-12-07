@@ -1,4 +1,5 @@
 #include "crypto.h"
+#include "epk_mutual.h"
 
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
@@ -151,5 +152,75 @@ int epk_crypto_unwrap(const uint8_t key[EPK_GCM_KEY_SIZE], const uint8_t iv[EPK_
     }
     epk_crypto_clear(end_bytes, sizeof end_bytes);
     EVP_CIPHER_CTX_free(ctx);
+    return result;
+}
+
+/* 计算线上规范摘要和存储完整性摘要，均使用 SHA-256。 */
+bool mt_sha256(const uint8_t *data, size_t len, uint8_t digest[32])
+{
+    size_t length = 0;
+    return EVP_Q_digest(NULL, "SHA256", NULL, data, len, digest, &length) == 1 && length == 32;
+}
+
+/* 只导入固定 P-256 公钥。OpenSSL 的公开参数校验负责有限点及曲线方程。 */
+static int mutual_public(const uint8_t raw[64], EVP_PKEY **key)
+{
+    char group[] = "prime256v1";
+    uint8_t sec1[65] = {4};
+    memcpy(sec1 + 1, raw, 64);
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, group, 0),
+        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, sec1, sizeof sec1),
+        OSSL_PARAM_construct_end()
+    };
+    *key = NULL;
+    int result = -1;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "EC", NULL);
+    if (ctx && EVP_PKEY_fromdata_init(ctx) == 1) {
+        result = EVP_PKEY_fromdata(ctx, key, EVP_PKEY_PUBLIC_KEY, params);
+        if (result == 1) {
+            EVP_PKEY_CTX *check = EVP_PKEY_CTX_new_from_pkey(NULL, *key, NULL);
+            result = check ? EVP_PKEY_public_check(check) : -1;
+            EVP_PKEY_CTX_free(check);
+        }
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return result;
+}
+
+int mt_check_point(const uint8_t raw[64])
+{
+    EVP_PKEY *key;
+    int result = mutual_public(raw, &key);
+    EVP_PKEY_free(key);
+    return result;
+}
+
+/* 线上固定大端 r/s 仅在 EVP 边界转为 DER，摘要不再散列。 */
+int mt_verify_signature(const uint8_t raw[64], const uint8_t digest[32], const uint8_t sig[64])
+{
+    EVP_PKEY *key;
+    int result = mutual_public(raw, &key);
+    if (result != 1) {
+        EVP_PKEY_free(key);
+        return result;
+    }
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
+    BIGNUM *r = BN_bin2bn(sig, 32, NULL), *s = BN_bin2bn(sig + 32, 32, NULL);
+    ECDSA_SIG *pair = ECDSA_SIG_new();
+    result = -1;
+    if (r && s && pair && ECDSA_SIG_set0(pair, r, s) == 1) {
+        r = s = NULL;
+        uint8_t der[80], *next = der;
+        int length = i2d_ECDSA_SIG(pair, &next);
+        if (length > 0 && ctx && EVP_PKEY_verify_init(ctx) == 1 &&
+            EVP_PKEY_CTX_set_signature_md(ctx, EVP_sha256()) == 1)
+            result = EVP_PKEY_verify(ctx, der, (size_t)length, digest, 32);
+    }
+    BN_free(r);
+    BN_free(s);
+    ECDSA_SIG_free(pair);
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(key);
     return result;
 }

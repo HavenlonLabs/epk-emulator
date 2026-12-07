@@ -58,6 +58,7 @@ static enum epk_error key_error(enum epk_key_status status)
     case EPK_KEY_NO_PIN: return EPK_ERR_PIN_UNSET;
     case EPK_KEY_LOCKED: return EPK_ERR_PIN_LOCKED;
     case EPK_KEY_DENIED: return EPK_ERR_UNSUPPORTED;
+    case EPK_KEY_TRUST_STORAGE: return EPK_ERR_TRUST_STORAGE;
     default: return EPK_ERR_INTERNAL;
     }
 }
@@ -172,6 +173,18 @@ static enum epk_error pin_command(struct epk_device *device, const struct epk_me
 static enum epk_error dispatch(struct epk_device *device, const struct epk_message *msg, uint32_t now,
                                uint8_t *type, uint8_t *payload, uint16_t *size)
 {
+    struct mt_session *mutual = epk_device_mutual_session(device);
+    if (mt_is_message(msg->type)) {
+        *type = msg->type + 1u;
+        return (enum epk_error)mt_command(device, mutual, msg->type, msg->data, msg->length,
+                                          now, payload, EPK_MESSAGE_SIZE, size);
+    }
+    /* PIN 换代和工厂换钥均撤销尚未提交的事务。 */
+    if (msg->type == EPK_GEN_KEY_REQ || msg->type == EPK_PIN_SET_REQ ||
+        msg->type == EPK_PIN_VERIFY_REQ || msg->type == EPK_PIN_MODIFY_REQ)
+        mt_cancel(mutual);
+    if (msg->type >= EPK_GEN_KEY_REQ && msg->type <= EPK_PIN_STATUS_REQ && (msg->type & 1u) &&
+        epk_device_reset_pending(device)) return EPK_ERR_TRUST_STORAGE;
     if (!epk_tlvs_valid(msg->data, msg->length)) return EPK_ERR_PARAM;
     switch (msg->type) {
     case EPK_PING_REQ: {
@@ -219,15 +232,33 @@ static enum epk_error dispatch(struct epk_device *device, const struct epk_messa
 int epk_receive_device(struct epk_device *device, struct epk_rx *rx,
                        const uint8_t *report, size_t length, uint32_t now_ms, uint8_t *responses)
 {
+    struct mt_session *mutual = epk_device_mutual_session(device);
+    bool mutual_rx = rx->count != 0 && mt_is_message(rx->type);
     if (!report || length != EPK_REPORT_SIZE) {
+        if (mutual_rx) mt_cancel(mutual);
+        epk_reset_rx(rx);
+        return -1;
+    }
+    bool mutual_frame = mt_is_message(report[EPK_TYPE_OFFSET]);
+    /* 新命令只接受请求标志。被替换的未完成敏感消息同时撤销授权。 */
+    uint8_t flags = report[3];
+    if (mutual_rx && (flags & EPK_START)) mt_cancel(mutual);
+    if (mutual_frame && (flags & ~(EPK_START | EPK_END | EPK_ACK_REQUIRED))) {
+        mt_cancel(mutual);
         epk_reset_rx(rx);
         return -1;
     }
     struct epk_message message;
     enum epk_parse_result parsed = epk_decode_report(rx, report, &message);
-    if (parsed == EPK_FRAME_DROP) return -1;
+    if (parsed == EPK_FRAME_DROP) {
+        if (mutual_frame || mutual_rx) mt_cancel(mutual);
+        return -1;
+    }
     if (parsed == EPK_FRAME_WAIT) return 0;
-    if (parsed == EPK_FRAME_OVERFLOW) return error_response(&message, EPK_ERR_OVERFLOW, responses);
+    if (parsed == EPK_FRAME_OVERFLOW) {
+        if (mt_is_message(message.type)) mt_cancel(epk_device_mutual_session(device));
+        return error_response(&message, EPK_ERR_OVERFLOW, responses);
+    }
 
     uint8_t payload[EPK_MESSAGE_SIZE], type = 0;
     uint16_t size = 0;

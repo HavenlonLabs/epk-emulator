@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 struct epk_storage;
-enum epk_storage_item { EPK_STORE_UID, EPK_STORE_SLOT_ZERO, EPK_STORE_PIN };
+enum epk_storage_item { EPK_STORE_UID, EPK_STORE_SLOT_ZERO, EPK_STORE_PIN, EPK_STORE_ESM_BINDING };
 
 struct epk_storage *epk_storage_open(const char *directory);
 void epk_storage_close(struct epk_storage *store);
