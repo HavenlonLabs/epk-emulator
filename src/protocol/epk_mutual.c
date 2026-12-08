@@ -1,4 +1,4 @@
-/* HID 双向绑定、受约束导入和凭证生命周期授权。实体 EPK 与模拟器共享此业务实现。 */
+/* HID 双向绑定、受约束导入和生命周期授权。实体 EPK 与模拟器共享此业务实现。 */
 #include "epk_mutual.h"
 
 #include <string.h>
@@ -6,7 +6,12 @@
 /* 各命令共用 TLV 标签，固定用途和目标字段参与后续签名。 */
 enum {
     MT_VERSION = 1,
-    MT_WECHATPAY_V3 = 1,
+    MT_WECHATPAY_V3 = 0x01,
+    MT_HUB_SOURCE = 0x02,
+    MT_CREDENTIAL_ENABLE = 0x11,
+    MT_CREDENTIAL_DELETE = 0x13,
+    MT_SOURCE_ENABLE = 0x14,
+    MT_SOURCE_DELETE = 0x15,
     MT_TTL_MS = 60000,
     TAG_VERSION = 0x60,
     TAG_STATE,
@@ -327,14 +332,15 @@ static uint8_t bind_register(void *device, struct mt_session *session, struct cu
     return bind_receipt(device, &session->context.binding, &confirmed, out, size);
 }
 
-/* 导入三步均重复验证用途、Executor 和 Binding ID。 */
-static bool import_context(struct cursor *c, const uint8_t **executor, const uint8_t **id)
+/* 导入三步校验 Executor、Binding ID 和固定导入用途；零表示无效。 */
+static uint8_t import_context(struct cursor *c, const uint8_t **executor, const uint8_t **id)
 {
     const uint8_t *purpose = take(c, TAG_PURPOSE, 1);
     *executor = take(c, TAG_EXECUTOR, 18);
     *id = take(c, TAG_ID, 16);
-    return purpose && *purpose == MT_WECHATPAY_V3 && *executor && *id &&
-           valid_serial(*executor) && valid_uuid(*id);
+    if (!purpose || (*purpose != MT_WECHATPAY_V3 && *purpose != MT_HUB_SOURCE) ||
+        !*executor || !*id || !valid_serial(*executor) || !valid_uuid(*id)) return 0;
+    return *purpose;
 }
 
 static uint8_t lookup_import(void *device, const uint8_t *executor, const uint8_t *id,
@@ -362,7 +368,6 @@ void mt_pin_verified(void *device, struct mt_session *session)
     memcpy(session->context.import.executor, record.executor, 18);
     memcpy(session->context.import.id, record.id, 16);
     memcpy(session->context.import.record_fpr, record.fingerprint, 32);
-    session->context.import.purpose = MT_WECHATPAY_V3;
     session->issued = now;
     session->phase = MT_IMPORT_PIN;
 }
@@ -388,7 +393,8 @@ static uint8_t import_begin(void *device, struct mt_session *session, struct cur
                             uint32_t now, uint8_t *out, uint16_t *size)
 {
     const uint8_t *executor, *id;
-    if (!import_context(&c, &executor, &id) || c.remaining) return MT_PARAM;
+    uint8_t purpose = import_context(&c, &executor, &id);
+    if (!purpose || c.remaining) return MT_PARAM;
     struct mt_record record;
     uint8_t gate = lookup_import(device, executor, id, &record);
     if (gate != MT_OK) return gate;
@@ -396,8 +402,9 @@ static uint8_t import_begin(void *device, struct mt_session *session, struct cur
     if (!same_binding(session, &record)) return MT_TRANSACTION;
     gate = import_deadline(session->issued);
     if (gate != MT_OK) return gate;
-    /* Consume before RNG. mt_command clears the entire slot on any failure. */
+    /* 消费 PIN 授权并锁定本笔用途，再生成随机数；失败时由 mt_command 清槽。 */
     session->phase = MT_IMPORT_PENDING;
+    session->context.import.purpose = purpose;
     if (!mt_platform_random(device, session->nonce) || !nonzero(session->nonce, 32)) return MT_INTERNAL;
     session->issued = now;
     emit(out, size, TAG_NONCE, session->nonce, 32);
@@ -406,12 +413,12 @@ static uint8_t import_begin(void *device, struct mt_session *session, struct cur
 
 /* 两个导入预映像拥有同一个上下文前缀。每个域带一个 NUL，字段均无 TLV 头。 */
 static uint8_t *import_preimage(uint8_t *p, const char *domain, size_t domain_size,
-                                const struct mt_record *record, const uint8_t *nonce,
+                                uint8_t purpose, const struct mt_record *record, const uint8_t *nonce,
                                 const uint8_t *tx, const uint8_t *challenge)
 {
     memcpy(p, domain, domain_size); p += domain_size;
     *p++ = MT_VERSION;
-    *p++ = MT_WECHATPAY_V3;
+    *p++ = purpose;
     memcpy(p, record->executor, 18); p += 18;
     memcpy(p, record->id, 16); p += 16;
     memcpy(p, nonce, 32); p += 32;
@@ -424,7 +431,8 @@ static uint8_t verify_import(void *device, struct mt_session *session, struct cu
                              uint8_t *out, uint16_t *size)
 {
     const uint8_t *executor, *id;
-    if (!import_context(&c, &executor, &id)) return MT_PARAM;
+    uint8_t purpose = import_context(&c, &executor, &id);
+    if (!purpose) return MT_PARAM;
     const uint8_t *nonce = take(&c, TAG_NONCE, 32);
     const uint8_t *tx = take(&c, TAG_TX, 16);
     const uint8_t *challenge = take(&c, TAG_CHALLENGE, 32);
@@ -436,6 +444,7 @@ static uint8_t verify_import(void *device, struct mt_session *session, struct cu
     uint8_t gate = lookup_import(device, executor, id, &record);
     if (gate != MT_OK) return gate;
     if (session->phase != MT_IMPORT_PENDING || !same_binding(session, &record) ||
+        purpose != session->context.import.purpose ||
         memcmp(session->nonce, nonce, 32)) return MT_TRANSACTION;
 
     int point = mt_check_point(record.key);
@@ -445,7 +454,7 @@ static uint8_t verify_import(void *device, struct mt_session *session, struct cu
     if (!valid_signature(proof)) return MT_PROOF;
     static const char domain[] = "HAVENLON-ESM-IMPORT-KEY";
     uint8_t preimage[sizeof domain + 2 + 18 + 16 + 32 + 16 + 32 + 64], digest[32];
-    uint8_t *p = import_preimage(preimage, domain, sizeof domain, &record, nonce, tx, challenge);
+    uint8_t *p = import_preimage(preimage, domain, sizeof domain, purpose, &record, nonce, tx, challenge);
     memcpy(p, key, 64);
     if (!mt_sha256(preimage, sizeof preimage, digest)) return MT_INTERNAL;
     uint8_t verified = proof_result(mt_verify_signature(record.key, digest, proof));
@@ -467,7 +476,8 @@ static uint8_t authorize_import(void *device, struct mt_session *session, struct
                                 uint8_t *out, uint16_t *size)
 {
     const uint8_t *executor, *id;
-    if (!import_context(&c, &executor, &id)) return MT_PARAM;
+    uint8_t purpose = import_context(&c, &executor, &id);
+    if (!purpose) return MT_PARAM;
     const uint8_t *nonce = take(&c, TAG_NONCE, 32);
     const uint8_t *tx = take(&c, TAG_TX, 16);
     const uint8_t *challenge = take(&c, TAG_CHALLENGE, 32);
@@ -479,6 +489,7 @@ static uint8_t authorize_import(void *device, struct mt_session *session, struct
     uint8_t gate = lookup_import(device, executor, id, &record);
     if (gate != MT_OK) return gate;
     if (session->phase != MT_VERIFIED || !same_binding(session, &record) ||
+        purpose != session->context.import.purpose ||
         memcmp(session->nonce, nonce, 32) ||
         memcmp(session->context.import.tx, tx, 16) ||
         memcmp(session->context.import.challenge, challenge, 32) ||
@@ -486,7 +497,7 @@ static uint8_t authorize_import(void *device, struct mt_session *session, struct
 
     static const char domain[] = "HAVENLON-EPK-IMPORT-AUTH";
     uint8_t preimage[sizeof domain + 2 + 18 + 16 + 32 + 16 + 32 + 64], digest[32], sig[64];
-    uint8_t *p = import_preimage(preimage, domain, sizeof domain, &record, nonce, tx, challenge);
+    uint8_t *p = import_preimage(preimage, domain, sizeof domain, purpose, &record, nonce, tx, challenge);
     memcpy(p, session->context.import.key_fpr, 32);
     memcpy(p + 32, envelope, 32);
     uint32_t issued = session->issued;
@@ -510,7 +521,9 @@ static uint8_t credential_operation(void *device, struct mt_session *session, st
     const uint8_t *executor = take(&c, TAG_EXECUTOR, 18);
     const uint8_t *binding = take(&c, TAG_ID, 16);
     const uint8_t *target = take(&c, TAG_CREDENTIAL_ID, 16);
-    if (!purpose || (*purpose != 0x11 && *purpose != 0x13) || !executor || !valid_serial(executor) ||
+    if (!purpose || (*purpose != MT_CREDENTIAL_ENABLE && *purpose != MT_CREDENTIAL_DELETE &&
+                     *purpose != MT_SOURCE_ENABLE && *purpose != MT_SOURCE_DELETE) ||
+        !executor || !valid_serial(executor) ||
         !binding || !valid_uuid(binding) || !target || !valid_uuid(target))
         return MT_PARAM;
     /* 此快照只用于校验当前绑定，成功或失败都不修改持久记录。 */

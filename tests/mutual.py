@@ -23,6 +23,7 @@ EXEC, BID, TX, CHAL = (V[key] for key in ("executor", "binding_id", "tx", "chall
 KEY, TEMP, TEMP_FPR = (V[key] for key in ("esm_public", "temporary_public", "temporary_fingerprint"))
 TIME = (1796567200).to_bytes(8, "big")
 VERSION = b"\x01"
+CREDENTIAL, SOURCE = b"\x01", b"\x02"
 CONFIRM_DOMAIN = b"HAVENLON-EPK-BIND-CONFIRM\0"
 PIN = b"\x11" * 32
 WRONG = b"\x22" * 32
@@ -192,22 +193,24 @@ def registration(nonce, digest, key=KEY, binding=BID, wrong=False):
             + tlv(0x66, mutate(proof, len(proof) - 1) if wrong else proof))
 
 
-def import_context(purpose=VERSION):
+def import_context(purpose=CREDENTIAL):
     return version() + tlv(0x6B, purpose) + tlv(0x62, EXEC) + tlv(0x64, BID)
 
 
-def import_prefix(nonce, tx=TX, challenge=CHAL):
-    return b"\x01\x01" + EXEC + BID + nonce + tx + challenge
+def import_prefix(nonce, tx=TX, challenge=CHAL, purpose=CREDENTIAL):
+    return VERSION + purpose + EXEC + BID + nonce + tx + challenge
 
 
-def verify_request(nonce, *, actual_key=TEMP, actual_challenge=CHAL, proof_nonce=None, wrong=False, signer=ESM):
-    digest = sha(b"HAVENLON-ESM-IMPORT-KEY\0" + import_prefix(proof_nonce or nonce) + TEMP)
+def verify_request(nonce, *, actual_key=TEMP, actual_challenge=CHAL, proof_nonce=None,
+                   wrong=False, signer=ESM, purpose=CREDENTIAL, proof_purpose=None):
+    prefix = import_prefix(proof_nonce or nonce, purpose=proof_purpose or purpose)
+    digest = sha(b"HAVENLON-ESM-IMPORT-KEY\0" + prefix + TEMP)
     proof = sign(digest, signer)
-    return (import_context() + tlv(0x67, nonce) + tlv(0x68, TX) + tlv(0x69, actual_challenge)
+    return (import_context(purpose) + tlv(0x67, nonce) + tlv(0x68, TX) + tlv(0x69, actual_challenge)
             + tlv(0x65, actual_key) + tlv(0x66, mutate(proof) if wrong else proof))
 
 
-def authorization(nonce, *, tx=TX, challenge=CHAL, fingerprint=TEMP_FPR, purpose=VERSION,
+def authorization(nonce, *, tx=TX, challenge=CHAL, fingerprint=TEMP_FPR, purpose=CREDENTIAL,
                   seal_hash=V["envelope_hash"]):
     return (import_context(purpose) + tlv(0x67, nonce) + tlv(0x68, tx) + tlv(0x69, challenge)
             + tlv(0x6D, fingerprint) + tlv(0x6C, seal_hash))
@@ -312,6 +315,103 @@ def first_registration(device, readback_error):
     receipt = check_receipt(device.request(REGISTER, request), public, serial)
     status(device, bound=True)
     return receipt
+
+
+def check_source_import(device, public):
+    """以同一套分片报文核对来源和凭证的门禁、签名范围和授权消费。"""
+    print("S03-A START")
+    source = import_context(SOURCE)
+
+    def start(purpose=SOURCE):
+        device.pin()
+        return device.request(IMPORT, import_context(purpose))[0x67]
+
+    def verify(nonce, purpose=SOURCE):
+        assert device.request(VERIFY, verify_request(nonce, purpose=purpose)) == {
+            0x60: VERSION, 0x6D: TEMP_FPR,
+        }
+
+    count = device.sign_calls()
+    device.control(1)
+    device.request(IMPORT, source, 0x0B)
+    device.pin()
+    device.request(0x09, tlv(0x31, bytes(2)))  # READ_KEY 证明设备仍处于解锁状态。
+    device.request(IMPORT, source, 0x0B)
+    device.pin()
+    failed = device.request(0x11, device.pin_params + tlv(0x54, WRONG))
+    assert failed[0x56] == b"\x03"
+    device.request(IMPORT, source, 0x0B)
+    device.advance(10000)
+    print("PASS S03-A no current PIN, already unlocked, wrong PIN revokes old grant")
+
+    for conflict in (source.replace(EXEC, mutate(EXEC), 1),
+                     source.replace(BID, mutate(BID), 1)):
+        device.pin()
+        device.request(IMPORT, conflict, 0x0D)
+        device.request(IMPORT, source, 0x0B)
+    for invalid in (b"\x00", b"\x03", b"\x11", b"\x13"):
+        device.pin()
+        device.request(IMPORT, import_context(invalid), 0x07)
+        device.request(IMPORT, source, 0x0B)
+    nonce = start()
+    device.request(VERIFY, verify_request(nonce, purpose=SOURCE, actual_challenge=bytes(32)), 0x07)
+    nonce = start()
+    verify(nonce)
+    device.request(SIGN, authorization(nonce, purpose=SOURCE, challenge=mutate(CHAL)), 0x10)
+    device.request(SIGN, authorization(nonce, purpose=SOURCE), 0x10)
+    nonce = start()
+    verify(nonce)
+    device.advance(60000)
+    device.request(SIGN, authorization(nonce, purpose=SOURCE), 0x10)
+    nonce = start()
+    verify(nonce)
+    device.request(3)  # 插入其他业务会撤销本笔。
+    device.request(SIGN, authorization(nonce, purpose=SOURCE), 0x10)
+    print("PASS S03-A binding conflicts, invalid purpose/Challenge, expiry and cancellation")
+
+    for purpose, other in ((CREDENTIAL, SOURCE), (SOURCE, CREDENTIAL)):
+        nonce = start(purpose)
+        device.request(VERIFY, verify_request(nonce, purpose=other), 0x10)
+        device.request(VERIFY, verify_request(nonce, purpose=purpose), 0x10)
+        nonce = start(purpose)
+        device.request(VERIFY, verify_request(nonce, purpose=purpose, proof_purpose=other), 0x0F)
+        nonce = start(purpose)
+        verify(nonce, purpose)
+        device.request(SIGN, authorization(nonce, purpose=other), 0x10)
+        device.request(SIGN, authorization(nonce, purpose=purpose), 0x10)
+    assert device.sign_calls() == count
+    print("PASS S03-A bidirectional scope substitution and wrong ESM proof, no signature generated")
+
+    for purpose, other in ((CREDENTIAL, SOURCE), (SOURCE, CREDENTIAL)):
+        nonce = start(purpose)
+        verify(nonce, purpose)
+        request = authorization(nonce, purpose=purpose)
+        signed = device.request(SIGN, request)
+        assert list(signed) == [0x60, 0x42] and signed[0x60] == VERSION and len(signed[0x42]) == 64
+        domain = b"HAVENLON-EPK-IMPORT-AUTH\0"
+        suffix = TEMP_FPR + V["envelope_hash"]
+        verify_signature(public, sha(domain + import_prefix(nonce, purpose=purpose) + suffix), signed[0x42])
+        try:
+            verify_signature(public, sha(domain + import_prefix(nonce, purpose=other) + suffix), signed[0x42])
+        except InvalidSignature:
+            pass
+        else:
+            raise AssertionError("签名在另一导入用途下通过验签")
+        device.request(SIGN, request, 0x10)
+        device.request(IMPORT, import_context(purpose), 0x0B)
+    assert device.sign_calls() == (count + 2) % 256
+    print("PASS S03-A signatures verify only in their own purpose, one-shot signing for both")
+
+    nonce = start()
+    verify(nonce)
+    request = authorization(nonce, purpose=SOURCE)
+    device.control(9, 1)
+    device.request(SIGN, request, 0x08)
+    device.control(9, 0)
+    device.request(SIGN, request, 0x10)
+    assert device.sign_calls() == (count + 3) % 256
+    print("PASS S03-A failed source signing consumes the grant")
+    print("S03-A END")
 
 
 # 两种设备执行同一套报文，检查正常签名及篡改、超时和重放的拒绝结果。
@@ -531,7 +631,7 @@ def exercise(device):
 
     nonce = get_nonce()
     verified(nonce)
-    device.request(SIGN, authorization(nonce, purpose=b"\x02"), 7)
+    device.request(SIGN, authorization(nonce, purpose=b"\x03"), 7)
     device.request(SIGN, authorization(nonce), 0x10)
     if not device.firmware:
         original = device.path.read_bytes()
@@ -641,6 +741,8 @@ def exercise(device):
     device.advance(1)
     device.request(SIGN, authorization(nonce), 0x10)
     print("PASS incomplete request, USB/PIN generation change and 60 s expiry across uint32 rollover")
+
+    check_source_import(device, pub)
 
     if device.firmware:
         device.control(4)
