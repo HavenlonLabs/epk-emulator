@@ -118,3 +118,8 @@ $(BUILD_DIR)/mutual-transport: tests/mutual_transport.c tests/mutual_vector_test
                              $(BUILD_DIR)/mutual-test-device.o $(BUILD_DIR)/mutual-test-storage.o $(HEADERS) Makefile
 	mkdir -p "$(@D)"
 	$(COMPILE) $(filter %.c %.o,$^) $(LINK) -o "$@"
+
+PYTHON ?= python3
+.PHONY: check-mutual
+check-mutual: mutual-transport
+	$(PYTHON) tests/mutual.py "$(abspath $(BUILD_DIR))/mutual-transport"

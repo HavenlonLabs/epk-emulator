@@ -3,10 +3,6 @@
 
 #include <string.h>
 
-#ifndef EPK_MUTUAL_IMPORT_ENABLED
-#define EPK_MUTUAL_IMPORT_ENABLED 0
-#endif
-
 enum {
     MT_VERSION = 1, MT_WECHATPAY_V3 = 1, MT_TTL_MS = 60000,
     TAG_VERSION = 0x60, TAG_STATE, TAG_EXECUTOR, TAG_FPR, TAG_ID, TAG_KEY, TAG_PROOF,
@@ -479,7 +475,6 @@ static uint8_t authorize_import(void *device, struct mt_session *session, struct
     memcpy(p + 32, envelope, 32);
     uint32_t issued = session->issued;
     mt_cancel(session);
-    if (!EPK_MUTUAL_IMPORT_ENABLED) return MT_DISABLED;
     if (!mt_sha256(preimage, sizeof preimage, digest)) return MT_INTERNAL;
     if (!mt_platform_live(device)) return MT_PIN_LOCKED;
     gate = import_deadline(issued);

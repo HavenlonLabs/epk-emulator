@@ -302,7 +302,7 @@ def first_registration(device, readback_error):
     return receipt
 
 
-def exercise(device, enabled):
+def exercise(device):
     status(device)
     device.request(QUERY, version() * 2, 7)
     device.request(BIND, bind_request(), 0x0C)
@@ -501,31 +501,25 @@ def exercise(device, enabled):
     device.request(SIGN, request, 0x10)  # intervening SIG_MSG revoked the transaction
     nonce = get_nonce()
     verified(nonce)
-    request = authorization(nonce)
     count = device.sign_calls()
-    if enabled:
-        check_seal_signature(device, nonce, pub)
-        assert device.sign_calls() == (count + 1) % 256
-        nonce = get_nonce()
-        verified(nonce)
-        device.control(9, 1)
-        request = authorization(nonce)
-        device.request(SIGN, request, 8)
-        device.control(9, 0)
-        assert device.sign_calls() == (count + 2) % 256
-        device.request(SIGN, request, 0x10)
-        nonce = get_nonce()
-        verified(nonce)
-        request = authorization(nonce)
-        device.control(12)
-        device.request(SIGN, request, 0x10)
-        device.now = (device.now + 60000) % (1 << 32)
-        assert device.sign_calls() == (count + 3) % 256
-        print("PASS backend sees consumed slot; backend error and expiry during signing both discard the authorization")
-    else:
-        device.request(SIGN, request, 6)
-        assert device.sign_calls() == count
-        print("PASS ordinary build consumes valid 1F and returns 06 without calling Slot 0")
+    check_seal_signature(device, nonce, pub)
+    assert device.sign_calls() == (count + 1) % 256
+    nonce = get_nonce()
+    verified(nonce)
+    device.control(9, 1)
+    request = authorization(nonce)
+    device.request(SIGN, request, 8)
+    device.control(9, 0)
+    assert device.sign_calls() == (count + 2) % 256
+    device.request(SIGN, request, 0x10)
+    nonce = get_nonce()
+    verified(nonce)
+    request = authorization(nonce)
+    device.control(12)
+    device.request(SIGN, request, 0x10)
+    device.now = (device.now + 60000) % (1 << 32)
+    assert device.sign_calls() == (count + 3) % 256
+    print("PASS backend sees consumed slot; backend error and expiry during signing both discard the authorization")
     device.request(SIGN, request, 0x10)
     device.request(VERIFY, verify_request(nonce), 0x10)
     print("PASS bound key fingerprint, wrong purpose/transaction denied, Slot 0 digest and one-shot consumption")
@@ -616,7 +610,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("transport")
     parser.add_argument("--firmware", action="store_true")
-    parser.add_argument("--enabled", action="store_true")
     parser.add_argument("--receipt-out", type=Path)
     args = parser.parse_args()
     for label, key in (("legacy", "epk_public"), ("register", "esm_public"),
@@ -628,7 +621,7 @@ def main():
     results = {}
     for name, check in (("normal", lambda d: first_registration(d, False)),
                         ("readback_retry", lambda d: first_registration(d, True)),
-                        ("restart_retry", lambda d: exercise(d, args.enabled))):
+                        ("restart_retry", exercise)):
         with tempfile.TemporaryDirectory(prefix="epk-mutual-") as directory:
             device = Device(args.transport, args.firmware, directory)
             try:

@@ -2,7 +2,7 @@
 
 This page describes the emulator's protocol behavior and known differences from the reference USB firmware. See [protocol.h](../include/protocol.h) for frame and command constants and [commands.c](../src/device/commands.c) for command dispatch.
 
-See the [unified HID contract](../Harness/HAVENLON-EPK-S04-C2-C1-20261208/HID-CONTRACT.md) for mutual binding, registration receipts, and import gates.
+See the [unified HID contract](../Harness/HAVENLON-EPK-S04-C2-C1-20261208/HID-CONTRACT.md) for mutual binding and registration receipts. The [import authorization contract](import-authorization.md) specifies per-import PIN verification and constrained Slot 0 signing.
 
 ## USB descriptors
 

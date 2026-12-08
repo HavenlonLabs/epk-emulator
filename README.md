@@ -1,6 +1,6 @@
 # HAVENLON EPK Emulator
 
-The EPK Emulator is a Linux USB HID Gadget implementation of the EPK provisioning key for isolated development and interoperability testing. It implements the reference HID flow for device information, PIN management, P-256 public keys, and signed mutual binding. See the [unified HID contract](Harness/HAVENLON-EPK-S04-C2-C1-20261208/HID-CONTRACT.md) for registration receipts and command gates.
+The EPK Emulator is a Linux USB HID Gadget implementation of the EPK provisioning key for isolated development and interoperability testing. It implements the reference HID flow for device information, PIN management, P-256 public keys, and signed mutual binding. See the [unified HID contract](Harness/HAVENLON-EPK-S04-C2-C1-20261208/HID-CONTRACT.md) for registration receipts and the [import authorization contract](docs/import-authorization.md) for constrained signing.
 
 ## Platforms and hardware
 
