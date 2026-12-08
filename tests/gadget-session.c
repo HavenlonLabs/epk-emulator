@@ -7,7 +7,7 @@
 #define read test_read
 #define write test_write
 #define fstat test_fstat
-#define clock_gettime test_clock_gettime
+#define mt_platform_now test_platform_now
 #include "../src/transport/linux_gadget.c"
 #undef open
 #undef close
@@ -16,7 +16,7 @@
 #undef read
 #undef write
 #undef fstat
-#undef clock_gettime
+#undef mt_platform_now
 
 #include "../src/device/device.h"
 
@@ -111,12 +111,10 @@ ssize_t test_pread(int fd, void *out, size_t size, off_t off)
     return (ssize_t)length;
 }
 
-int test_clock_gettime(clockid_t clock_id, struct timespec *now)
+bool test_platform_now(uint32_t *now)
 {
-    assert(clock_id == CLOCK_MONOTONIC);
-    now->tv_sec = 1;
-    now->tv_nsec = 0;
-    return 0;
+    *now = 1000;
+    return true;
 }
 
 int test_poll(struct pollfd *fds, nfds_t count, int timeout)

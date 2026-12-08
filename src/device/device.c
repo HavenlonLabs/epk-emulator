@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "device.h"
 
 #include "crypto.h"
@@ -6,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { BUSINESS_SERIAL_BYTES = 8, USB_SERIAL_BYTES = 5 };
 struct epk_device {
@@ -276,6 +278,14 @@ uint8_t mt_platform_pin(void *context)
     if (epk_pin_is_set(device->pin, &set) != EPK_PIN_OK) return MT_INTERNAL;
     if (!set) return MT_PIN_UNSET;
     return mt_platform_live(device) ? MT_OK : MT_PIN_LOCKED;
+}
+
+bool mt_platform_now(uint32_t *now)
+{
+    struct timespec tick;
+    if (clock_gettime(CLOCK_MONOTONIC, &tick) != 0) return false;
+    *now = (uint32_t)((uint64_t)tick.tv_sec * 1000u + (uint64_t)tick.tv_nsec / 1000000u);
+    return true;
 }
 
 bool mt_platform_live(void *context)

@@ -108,7 +108,7 @@ mutual-transport: $(BUILD_DIR)/mutual-transport
 MUTUAL_TEST_CORE := $(filter-out src/device/device.c src/storage/storage.c,$(CORE))
 $(BUILD_DIR)/mutual-test-device.o: src/device/device.c $(HEADERS) Makefile
 	mkdir -p "$(@D)"
-	$(COMPILE) -Dmt_platform_sign=mt_test_real_sign -c "$<" -o "$@"
+	$(COMPILE) -Dmt_platform_now=mt_test_real_now -Dmt_platform_sign=mt_test_real_sign -c "$<" -o "$@"
 
 $(BUILD_DIR)/mutual-test-storage.o: src/storage/storage.c $(HEADERS) Makefile
 	mkdir -p "$(@D)"

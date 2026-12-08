@@ -130,14 +130,6 @@ static int open_hid(const char *path)
     return -1;
 }
 
-static int monotonic_ms(uint32_t *out)
-{
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
-    *out = (uint32_t)((uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u);
-    return 0;
-}
-
 /* The watch and snapshot descriptors have distinct sysfs poll state. */
 static int session_online(int watch_fd, int state_fd)
 {
@@ -185,7 +177,7 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
     }
     while (!status && !*stop_requested) {
         uint32_t now;
-        if (monotonic_ms(&now) != 0) {
+        if (!mt_platform_now(&now)) {
             perror("clock_gettime");
             status = 1;
             break;
@@ -218,7 +210,8 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
         if (pending > 0 && (uint32_t)(now - sent_since) >= TRANSMIT_DEADLINE_MS) {
             epk_log("HID IN deadline expired; discard pending response");
             /* 敏感响应无法送达时撤销该响应创建的事务。 */
-            if (mt_is_message(output[index * EPK_REPORT_SIZE + EPK_TYPE_OFFSET]))
+            uint8_t type = output[index * EPK_REPORT_SIZE + EPK_TYPE_OFFSET];
+            if (type == EPK_PIN_VERIFY_RESP || mt_is_message(type))
                 mt_cancel(epk_device_mutual_session(device));
             epk_crypto_clear(output, sizeof output);
             epk_reset_rx(&rx);
@@ -265,11 +258,13 @@ int epk_gadget_serve(struct epk_device *device, const char *hid_path, const char
                 reconnect = !online;
                 if (!reconnect && amount == EPK_REPORT_SIZE) epk_log_report_metadata("OUT", input);
                 if (!reconnect && pending > 0) {
-                    if (amount == EPK_REPORT_SIZE && mt_is_message(input[EPK_TYPE_OFFSET]))
+                    uint8_t type = amount == EPK_REPORT_SIZE ? input[EPK_TYPE_OFFSET] : 0;
+                    mt_observe_request(epk_device_mutual_session(device), type);
+                    if (mt_is_message(type))
                         mt_cancel(epk_device_mutual_session(device));
                     epk_log("OUT rejected while IN response pending");
                 } else if (!reconnect) {
-                    if (monotonic_ms(&now) != 0) {
+                    if (!mt_platform_now(&now)) {
                         perror("clock_gettime for report");
                         status = 1;
                         break;

@@ -117,6 +117,16 @@ void mt_expire(struct mt_session *session, uint32_t now)
     if (session->phase != MT_IDLE && now - session->issued >= MT_TTL_MS) mt_cancel(session);
 }
 
+/* 11 has no purpose field. Only the next request may claim its successful
+ * verification. An intervening report also ends an ongoing import sequence. */
+void mt_observe_request(struct mt_session *session, uint8_t type)
+{
+    if ((session->phase == MT_IMPORT_PIN && type != MT_IMPORT_BEGIN) ||
+        (session->phase == MT_IMPORT_PENDING && type != MT_VERIFY) ||
+        (session->phase == MT_VERIFIED && type != MT_AUTHORIZE))
+        mt_cancel(session);
+}
+
 bool mt_is_message(uint8_t type)
 {
     return type >= MT_QUERY && type <= MT_IMPORT_BEGIN + 1;
@@ -327,6 +337,40 @@ static uint8_t lookup_import(void *device, const uint8_t *executor, const uint8_
     return MT_OK;
 }
 
+/* A successful wire PIN Verify may authorize the registered peer on this
+ * device. PIN setup, modification and an unlocked session cannot mint it. */
+void mt_pin_verified(void *device, struct mt_session *session)
+{
+    struct mt_record record;
+    uint32_t now;
+    mt_cancel(session);
+    if (!mt_platform_live(device) || mt_platform_load(device, &record) != MT_BOUND ||
+        !mt_platform_now(&now)) return;
+    memcpy(session->context.import.generation, record.generation, 4);
+    memcpy(session->context.import.executor, record.executor, 18);
+    memcpy(session->context.import.id, record.id, 16);
+    memcpy(session->context.import.record_fpr, record.fingerprint, 32);
+    session->context.import.purpose = MT_WECHATPAY_V3;
+    session->issued = now;
+    session->phase = MT_IMPORT_PIN;
+}
+
+static bool same_binding(const struct mt_session *session, const struct mt_record *record)
+{
+    return session->context.import.purpose == MT_WECHATPAY_V3 &&
+           !memcmp(session->context.import.generation, record->generation, 4) &&
+           !memcmp(session->context.import.executor, record->executor, 18) &&
+           !memcmp(session->context.import.id, record->id, 16) &&
+           !memcmp(session->context.import.record_fpr, record->fingerprint, 32);
+}
+
+static uint8_t import_deadline(uint32_t issued)
+{
+    uint32_t now;
+    if (!mt_platform_now(&now)) return MT_INTERNAL;
+    return now - issued >= MT_TTL_MS ? MT_TRANSACTION : MT_OK;
+}
+
 /* EPK 先生成导入 nonce，它也必须受 ESM 签名保护。旧 ESM 响应在新会话无法重放。 */
 static uint8_t import_begin(void *device, struct mt_session *session, struct cursor c,
                             uint32_t now, uint8_t *out, uint16_t *size)
@@ -336,27 +380,16 @@ static uint8_t import_begin(void *device, struct mt_session *session, struct cur
     struct mt_record record;
     uint8_t gate = lookup_import(device, executor, id, &record);
     if (gate != MT_OK) return gate;
-    if (!mt_platform_random(device, session->nonce) || !nonzero(session->nonce, 32)) return MT_INTERNAL;
-    memcpy(session->context.import.generation, record.generation, 4);
-    memcpy(session->context.import.executor, executor, 18);
-    memcpy(session->context.import.id, id, 16);
-    memcpy(session->context.import.record_fpr, record.fingerprint, 32);
-    session->context.import.purpose = MT_WECHATPAY_V3;
+    if (session->phase != MT_IMPORT_PIN) return MT_PIN_LOCKED;
+    if (!same_binding(session, &record)) return MT_TRANSACTION;
+    gate = import_deadline(session->issued);
+    if (gate != MT_OK) return gate;
+    /* Consume before RNG. mt_command clears the entire slot on any failure. */
     session->phase = MT_IMPORT_PENDING;
+    if (!mt_platform_random(device, session->nonce) || !nonzero(session->nonce, 32)) return MT_INTERNAL;
     session->issued = now;
     emit(out, size, TAG_NONCE, session->nonce, 32);
     return MT_OK;
-}
-
-static bool same_import(const struct mt_session *session, const struct mt_record *record,
-                        const uint8_t *nonce)
-{
-    return session->context.import.purpose == MT_WECHATPAY_V3 &&
-           !memcmp(session->nonce, nonce, 32) &&
-           !memcmp(session->context.import.generation, record->generation, 4) &&
-           !memcmp(session->context.import.executor, record->executor, 18) &&
-           !memcmp(session->context.import.id, record->id, 16) &&
-           !memcmp(session->context.import.record_fpr, record->fingerprint, 32);
 }
 
 /* 两个导入预映像拥有同一个上下文前缀。每个域带一个 NUL，字段均无 TLV 头。 */
@@ -390,7 +423,8 @@ static uint8_t verify_import(void *device, struct mt_session *session, struct cu
     struct mt_record record;
     uint8_t gate = lookup_import(device, executor, id, &record);
     if (gate != MT_OK) return gate;
-    if (session->phase != MT_IMPORT_PENDING || !same_import(session, &record, nonce)) return MT_TRANSACTION;
+    if (session->phase != MT_IMPORT_PENDING || !same_binding(session, &record) ||
+        memcmp(session->nonce, nonce, 32)) return MT_TRANSACTION;
 
     int point = mt_check_point(record.key);
     if (point != 1) return point == 0 ? MT_STORAGE : MT_INTERNAL;
@@ -409,6 +443,8 @@ static uint8_t verify_import(void *device, struct mt_session *session, struct cu
     memcpy(session->context.import.challenge, challenge, 32);
     uint8_t *fpr = session->context.import.key_fpr;
     if (!mt_sha256(key, 64, fpr)) return MT_INTERNAL;
+    gate = import_deadline(session->issued);
+    if (gate != MT_OK) return gate;
     session->phase = MT_VERIFIED;
     emit(out, size, TAG_KEY_FPR, fpr, 32);
     return MT_OK;
@@ -430,7 +466,8 @@ static uint8_t authorize_import(void *device, struct mt_session *session, struct
     struct mt_record record;
     uint8_t gate = lookup_import(device, executor, id, &record);
     if (gate != MT_OK) return gate;
-    if (session->phase != MT_VERIFIED || !same_import(session, &record, nonce) ||
+    if (session->phase != MT_VERIFIED || !same_binding(session, &record) ||
+        memcmp(session->nonce, nonce, 32) ||
         memcmp(session->context.import.tx, tx, 16) ||
         memcmp(session->context.import.challenge, challenge, 32) ||
         memcmp(session->context.import.key_fpr, key_fpr, 32)) return MT_TRANSACTION;
@@ -440,11 +477,16 @@ static uint8_t authorize_import(void *device, struct mt_session *session, struct
     uint8_t *p = import_preimage(preimage, domain, sizeof domain, &record, nonce, tx, challenge);
     memcpy(p, session->context.import.key_fpr, 32);
     memcpy(p + 32, envelope, 32);
+    uint32_t issued = session->issued;
     mt_cancel(session);
     if (!EPK_MUTUAL_IMPORT_ENABLED) return MT_DISABLED;
     if (!mt_sha256(preimage, sizeof preimage, digest)) return MT_INTERNAL;
     if (!mt_platform_live(device)) return MT_PIN_LOCKED;
-    if (!mt_platform_sign(device, digest, sig)) return MT_INTERNAL;
+    gate = import_deadline(issued);
+    if (gate != MT_OK) return gate;
+    if (!mt_platform_sign(device, digest, sig) || !valid_signature(sig)) return MT_INTERNAL;
+    gate = import_deadline(issued);
+    if (gate != MT_OK) return gate;
     emit(out, size, TAG_SIGNATURE, sig, 64);
     return MT_OK;
 }
@@ -473,7 +515,8 @@ uint8_t mt_command(void *device, struct mt_session *session, uint8_t type,
     const uint8_t *version = take(&c, TAG_VERSION, 1);
     *size = 0;
     mt_expire(session, now);
-    if (type == MT_BIND_BEGIN || type == MT_IMPORT_BEGIN) mt_cancel(session);
+    mt_observe_request(session, type);
+    if (type == MT_BIND_BEGIN) mt_cancel(session);
     if (version && *version == MT_VERSION) {
         /* 登记回执是 110 B，其他指令沿用当前的容量门槛。 */
         uint16_t required = type == MT_REGISTER ? BIND_RECEIPT_RESPONSE_SIZE : BIND_BEGIN_RESPONSE_SIZE;

@@ -148,6 +148,8 @@ static enum epk_error pin_command(struct epk_device *device, const struct epk_me
     *type = EPK_PIN_VERIFY_RESP;
     bool ok = epk_tlv_append(payload, size, EPK_TLV_PIN_VERIFY, &attempt.result, 1) &&
               epk_tlv_append(payload, size, EPK_TLV_PIN_FAILURES, &attempt.failures, 1);
+    if (ok && attempt.result == EPK_VERIFY_OK)
+        mt_pin_verified(device, epk_device_mutual_session(device));
     return ok ? EPK_OK : EPK_ERR_OVERFLOW;
 }
 
@@ -216,10 +218,12 @@ int epk_receive_device(struct epk_device *device, struct epk_rx *rx,
     struct mt_session *mutual = epk_device_mutual_session(device);
     bool mutual_rx = rx->count != 0 && mt_is_message(rx->type);
     if (!report || length != EPK_REPORT_SIZE) {
+        mt_observe_request(mutual, 0);
         if (mutual_rx) mt_cancel(mutual);
         epk_reset_rx(rx);
         return -1;
     }
+    mt_observe_request(mutual, report[EPK_TYPE_OFFSET]);
     bool mutual_frame = mt_is_message(report[EPK_TYPE_OFFSET]);
     /* 新命令只接受请求标志。被替换的未完成敏感消息同时撤销授权。 */
     uint8_t flags = report[3];

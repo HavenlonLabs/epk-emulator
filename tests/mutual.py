@@ -33,8 +33,8 @@ def sha(data):
     return hashlib.sha256(data).digest()
 
 
-def sign(digest):
-    der = ESM.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256()), deterministic_signing=True))
+def sign(digest, signer=ESM):
+    der = signer.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256()), deterministic_signing=True))
     r, s = utils.decode_dss_signature(der)
     return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
@@ -141,6 +141,9 @@ class Device:
             assert len(payload) == 110 and index == 3
         if error is not None:
             assert fields == {0xF0: bytes([error]), 0xF1: bytes([command])}, (command, error, fields)
+        if command in (IMPORT, VERIFY, SIGN):
+            outcome = f"error={fields[0xF0][0]:02X}" if error is not None else "ok"
+            print(f"HID {command:02X}/{expected_type:02X} {outcome} payload={total} reports={index}")
         return fields
 
     def pin(self, setup=False):
@@ -190,16 +193,51 @@ def import_prefix(nonce, tx=TX, challenge=CHAL):
     return b"\x01\x01" + EXEC + BID + nonce + tx + challenge
 
 
-def verify_request(nonce, *, actual_key=TEMP, actual_challenge=CHAL, proof_nonce=None, wrong=False):
+def verify_request(nonce, *, actual_key=TEMP, actual_challenge=CHAL, proof_nonce=None, wrong=False, signer=ESM):
     digest = sha(b"HAVENLON-ESM-IMPORT-KEY\0" + import_prefix(proof_nonce or nonce) + TEMP)
-    proof = sign(digest)
+    proof = sign(digest, signer)
     return (import_context() + tlv(0x67, nonce) + tlv(0x68, TX) + tlv(0x69, actual_challenge)
             + tlv(0x65, actual_key) + tlv(0x66, mutate(proof) if wrong else proof))
 
 
-def authorization(nonce, *, tx=TX, challenge=CHAL, fingerprint=TEMP_FPR, purpose=VERSION):
+def authorization(nonce, *, tx=TX, challenge=CHAL, fingerprint=TEMP_FPR, purpose=VERSION,
+                  seal_hash=V["envelope_hash"]):
     return (import_context(purpose) + tlv(0x67, nonce) + tlv(0x68, tx) + tlv(0x69, challenge)
-            + tlv(0x6D, fingerprint) + tlv(0x6C, V["envelope_hash"]))
+            + tlv(0x6D, fingerprint) + tlv(0x6C, seal_hash))
+
+
+def check_seal_signature(device, nonce, public):
+    # PyCryptodome 3.23+, synthetic peer. Seal and open the same C2-B buffer.
+    from Crypto.Protocol import HPKE
+    from Crypto.PublicKey import ECC
+    receiver = ECC.construct(curve="P-256", d=2)
+    assert receiver.public_key().export_key(format="raw")[1:] == TEMP
+    context = import_prefix(nonce) + TEMP
+    info = b"HAVENLON-SECURE-IMPORT\0" + context
+    values = [b"Wechatpay", b"v3", b"fixture", b"123", b"A123", b""]
+    aad = b"HAVENLON-SECURE-IMPORT-AAD\0" + context
+    aad += b"".join(struct.pack(">H", len(value)) + value for value in values)
+    body = b"synthetic opaque field"
+    sender = HPKE.new(receiver_key=receiver.public_key(), aead_id=HPKE.AEAD.AES256_GCM, info=info)
+    seal = TX + sender.enc + sender.seal(body, aad)
+    recipient = HPKE.new(receiver_key=receiver, aead_id=HPKE.AEAD.AES256_GCM, info=info, enc=seal[16:81])
+    assert recipient.unseal(seal[81:], aad) == body
+
+    def digest(data):
+        return sha(b"HAVENLON-EPK-IMPORT-AUTH\0" + import_prefix(nonce) + TEMP_FPR + sha(data))
+
+    req = authorization(nonce, seal_hash=sha(seal))
+    result = device.request(SIGN, req)
+    assert list(result) == [0x60, 0x42] and result[0x60] == VERSION and len(result[0x42]) == 64
+    verify_signature(public, digest(seal), result[0x42])
+    for offset in (0, 16, 81, len(seal) - 1):
+        try:
+            verify_signature(public, digest(mutate(seal, offset)), result[0x42])
+        except InvalidSignature:
+            continue
+        raise AssertionError(f"modified Seal accepted at offset {offset}")
+    device.request(SIGN, req, 0x10)
+    print("PASS fresh HPKE Seal, independent ECDSA verification, modified Tx/enc/ciphertext/tag rejected")
 
 
 def status(device, bound=False, error=None):
@@ -353,7 +391,49 @@ def exercise(device, enabled):
     assert bind_digest(device) == (pub, serial, digest)
     print("PASS restart receipt, same Slot 0, context tamper and second binding rejected, SIG_MSG gate")
 
-    get_nonce = lambda: device.request(IMPORT, import_context())[0x67]
+    def get_nonce():
+        device.pin()
+        return device.request(IMPORT, import_context())[0x67]
+
+    count = device.sign_calls()
+    device.request(IMPORT, import_context(), 0x0B)  # still unlocked by the preceding binding operation
+    for intervening, data in ((QUERY, version()), (9, tlv(0x31, b"\0\0")), (3, b"")):
+        device.pin()
+        device.request(intervening, data)
+        device.request(IMPORT, import_context(), 0x0B)
+    device.pin()
+    device.request(IMPORT, import_context()[:-1], 7)
+    device.request(IMPORT, import_context(), 0x0B)
+    device.pin()
+    device.request(IMPORT, import_context().replace(BID, mutate(BID)), 0x0D)
+    device.request(IMPORT, import_context(), 0x0B)
+    device.pin()
+    # An incomplete new PIN Verify already revokes the previous authorization.
+    device.proc.stdin.write(next(device.frames(0x11, device.pin_params + tlv(0x54, PIN))))
+    device.request(IMPORT, import_context(), 0x0B)
+    device.pin()
+    device.advance(60000)
+    device.request(IMPORT, import_context(), 0x0B)
+    nonce = get_nonce()
+    device.request(IMPORT, import_context(), 0x0B)
+    device.request(VERIFY, verify_request(nonce), 0x10)
+    for reset in (1, 3):
+        device.pin()
+        device.control(reset)
+        device.request(IMPORT, import_context(), 0x0B)
+    nonce = get_nonce()
+    device.request(VERIFY, verify_request(nonce, signer=ec.derive_private_key(3, ec.SECP256R1())), 0x0F)
+    device.request(VERIFY, verify_request(nonce), 0x10)
+    device.request(IMPORT, import_context(), 0x0B)
+    nonce = get_nonce()
+    device.request(VERIFY, verify_request(nonce).replace(BID, mutate(BID), 1), 0x0D)
+    device.request(VERIFY, verify_request(nonce), 0x10)
+    nonce = get_nonce()
+    device.request(VERIFY, verify_request(mutate(nonce)), 0x10)
+    device.request(VERIFY, verify_request(nonce), 0x10)
+    assert device.sign_calls() == count
+    print("PASS unlocked/other business, malformed or repeated Begin, binding, PIN expiry, USB/reset, wrong identity/nonce")
+
     verified = lambda nonce: device.request(VERIFY, verify_request(nonce))
     nonce = get_nonce()
     device.request(SIGN, authorization(nonce), 0x10)
@@ -379,6 +459,33 @@ def exercise(device, enabled):
     verified(nonce)
     device.request(SIGN, authorization(nonce, purpose=b"\x02"), 7)
     device.request(SIGN, authorization(nonce), 0x10)
+    if not device.firmware:
+        original = device.path.read_bytes()
+        changed = mutate(original[:-32], 8)  # nonzero little-endian generation, retain the same peer
+        if not any(changed[8:12]):
+            changed = mutate(original[:-32], 9)
+        for stage in (IMPORT, VERIFY, SIGN):
+            device.pin()
+            req = import_context()
+            if stage != IMPORT:
+                nonce = device.request(IMPORT, req)[0x67]
+                req = verify_request(nonce)
+            if stage == SIGN:
+                verified(nonce)
+                req = authorization(nonce)
+            device.path.write_bytes(changed + sha(changed))
+            device.request(stage, req, 0x10)
+            device.path.write_bytes(original)
+            device.request(IMPORT, import_context(), 0x0B)
+        print("PASS replacement binding generation revokes PIN, pending offer and verified transaction")
+
+    nonce = get_nonce()
+    verified(nonce)
+    device.request(SIGN, authorization(nonce).replace(BID, mutate(BID), 1), 0x0D)
+    device.request(SIGN, authorization(nonce), 0x10)
+    nonce = get_nonce()
+    verified(nonce)
+    device.request(SIGN, authorization(nonce, challenge=mutate(CHAL)), 0x10)
     nonce = get_nonce()
     verified(nonce)
     device.request(SIGN, authorization(nonce, tx=mutate(TX)), 0x10)
@@ -390,10 +497,35 @@ def exercise(device, enabled):
     request = authorization(nonce)
     auth_digest = sha(b"HAVENLON-EPK-IMPORT-AUTH\0" + import_prefix(nonce) + TEMP_FPR + V["envelope_hash"])
     device.request(0x0B, legacy_request(auth_digest), 6)
+    assert device.sign_calls() == count
+    device.request(SIGN, request, 0x10)  # intervening SIG_MSG revoked the transaction
+    nonce = get_nonce()
+    verified(nonce)
+    request = authorization(nonce)
+    count = device.sign_calls()
     if enabled:
-        verify_signature(pub, auth_digest, device.request(SIGN, request)[0x42])
+        check_seal_signature(device, nonce, pub)
+        assert device.sign_calls() == (count + 1) % 256
+        nonce = get_nonce()
+        verified(nonce)
+        device.control(9, 1)
+        request = authorization(nonce)
+        device.request(SIGN, request, 8)
+        device.control(9, 0)
+        assert device.sign_calls() == (count + 2) % 256
+        device.request(SIGN, request, 0x10)
+        nonce = get_nonce()
+        verified(nonce)
+        request = authorization(nonce)
+        device.control(12)
+        device.request(SIGN, request, 0x10)
+        device.now = (device.now + 60000) % (1 << 32)
+        assert device.sign_calls() == (count + 3) % 256
+        print("PASS backend sees consumed slot; backend error and expiry during signing both discard the authorization")
     else:
         device.request(SIGN, request, 6)
+        assert device.sign_calls() == count
+        print("PASS ordinary build consumes valid 1F and returns 06 without calling Slot 0")
     device.request(SIGN, request, 0x10)
     device.request(VERIFY, verify_request(nonce), 0x10)
     print("PASS bound key fingerprint, wrong purpose/transaction denied, Slot 0 digest and one-shot consumption")
@@ -413,10 +545,32 @@ def exercise(device, enabled):
     verified(nonce)
     device.pin()
     device.request(SIGN, authorization(nonce), 0x10)
-    device.advance((1 << 32) - device.now - 100)
     nonce = get_nonce()
     verified(nonce)
-    device.advance(60000)
+    device.control(3)
+    device.request(SIGN, authorization(nonce), 0x0B)
+    device.pin()
+    device.request(SIGN, authorization(nonce), 0x10)
+    nonce = get_nonce()
+    verified(nonce)
+    bad = device.request(0x11, device.pin_params + tlv(0x54, WRONG))
+    assert bad[0x56] == b"\x03"
+    device.advance(10000)
+    device.pin()
+    device.request(SIGN, authorization(nonce), 0x10)
+    first = get_nonce()
+    verified(first)
+    second = get_nonce()
+    verified(second)
+    device.request(SIGN, authorization(first), 0x10)
+    device.request(SIGN, authorization(second), 0x10)
+    print("PASS reboot, failed reverify and cross-transaction authorization revoke the old context")
+
+    device.advance((1 << 32) - device.now - 100)
+    nonce = get_nonce()
+    device.advance(59999)
+    verified(nonce)
+    device.advance(1)
     device.request(SIGN, authorization(nonce), 0x10)
     print("PASS incomplete request, USB/PIN generation change and 60 s expiry across uint32 rollover")
 

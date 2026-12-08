@@ -38,7 +38,7 @@ struct mt_bind_context {
 };
 
 /* 单个槽位的阶段和 nonce 共同约束 USB/PIN 生命周期，由平台在锁定时清空。 */
-enum mt_phase { MT_IDLE, MT_BIND_PENDING, MT_IMPORT_PENDING, MT_VERIFIED };
+enum mt_phase { MT_IDLE, MT_BIND_PENDING, MT_IMPORT_PIN, MT_IMPORT_PENDING, MT_VERIFIED };
 struct mt_session {
     enum mt_phase phase;
     uint32_t issued;
@@ -63,6 +63,8 @@ bool mt_record_encode(uint8_t out[MT_RECORD_SIZE], enum mt_load state, const str
 enum mt_load mt_record_decode(const uint8_t in[MT_RECORD_SIZE], struct mt_record *record);
 void mt_cancel(struct mt_session *session);
 void mt_expire(struct mt_session *session, uint32_t now);
+void mt_pin_verified(void *device, struct mt_session *session);
+void mt_observe_request(struct mt_session *session, uint8_t type);
 bool mt_is_message(uint8_t type);
 uint8_t mt_command(void *device, struct mt_session *session, uint8_t type,
                    const uint8_t *in, uint16_t len, uint32_t now,
@@ -73,6 +75,7 @@ uint8_t mt_legacy_gate(void *device);
 enum mt_load mt_platform_load(void *device, struct mt_record *record);
 bool mt_platform_commit(void *device, const struct mt_record *record);
 uint8_t mt_platform_pin(void *device);
+bool mt_platform_now(uint32_t *now);
 bool mt_platform_live(void *device);
 const char *mt_platform_serial(void *device);
 bool mt_platform_public(void *device, uint8_t key[64]);

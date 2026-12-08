@@ -1,12 +1,20 @@
 /* 合成对端的宿主 HID 适配。仅测试二进制识别保留控制帧。 */
-#include "epk.h"
+#include "../src/device/device.h"
 #include "mutual_vector_test.h"
 #include "storage.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
-static bool fail_sign, fail_committed_read;
+static bool fail_sign, fail_committed_read, expire_on_sign;
 static uint8_t sign_calls;
+static uint32_t now;
+
+bool mt_platform_now(uint32_t *tick)
+{
+    *tick = now;
+    return true;
+}
 
 bool mt_test_real_sign(void *device, const uint8_t digest[32], uint8_t signature[64]);
 int mt_test_real_storage_read(struct epk_storage *store, enum epk_storage_item item,
@@ -16,6 +24,11 @@ int mt_test_real_storage_read(struct epk_storage *store, enum epk_storage_item i
 bool mt_platform_sign(void *device, const uint8_t digest[32], uint8_t signature[64])
 {
     ++sign_calls;
+    if (expire_on_sign) {
+        if (epk_device_mutual_session(device)->phase != MT_IDLE) abort();
+        now += 60000u;
+        expire_on_sign = false;
+    }
     return !fail_sign && mt_test_real_sign(device, digest, signature);
 }
 
@@ -39,7 +52,6 @@ int main(int argc, char **argv)
     if (!device) return 2;
     struct epk_rx rx = {0};
     uint8_t frame[64], replies[EPK_RESPONSE_CAPACITY];
-    uint32_t now = 0;
     while (fread(frame, 1, sizeof frame, stdin) == sizeof frame) {
         if (frame[0] == 0xff) {
             switch (frame[1]) {
@@ -67,6 +79,9 @@ int main(int argc, char **argv)
                 continue;
             case 11:
                 fail_committed_read = true;
+                break;
+            case 12:
+                expire_on_sign = true;
                 break;
             default:
                 return 2;
