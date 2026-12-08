@@ -7,6 +7,14 @@
 #include <stdlib.h>
 
 static bool fail_sign, fail_committed_read, expire_on_sign;
+/* 只在测试用设备适配对象中替换摘要调用；持久记录认证独立运行。 */
+static bool fail_identity_hash;
+
+bool mt_test_identity_sha256(const uint8_t *data, size_t len, uint8_t digest[32])
+{
+    return !fail_identity_hash && mt_sha256(data, len, digest);
+}
+
 static uint8_t sign_calls;
 static uint32_t now;
 
@@ -79,6 +87,9 @@ int main(int argc, char **argv)
                 continue;
             case 11:
                 fail_committed_read = true;
+                break;
+            case 13:
+                fail_identity_hash = frame[2] != 0;
                 break;
             case 12:
                 expire_on_sign = true;

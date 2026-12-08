@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE
 #include "epk.h"
+#include "epk_mutual.h"
 #include "crypto.h"
 #include "pin.h"
 
@@ -91,6 +92,23 @@ static void expect_error(const struct packet *reply, uint8_t response, uint8_t r
     assert(reply->message.length == 8);
     assert(field(reply, EPK_TLV_ERROR, 1).value[0] == code);
     assert(field(reply, EPK_TLV_ERROR_REQUEST, 1).value[0] == request);
+}
+
+/* 对工厂换钥前后的未绑定查询逐字节核对实时指纹和精确字段集合。 */
+static void verify_unbound_identity(struct fixture *fixture, const uint8_t key[64])
+{
+    struct payload request = {0}, expected = {0};
+    struct packet reply;
+    const uint8_t version = 1, state = 0;
+    uint8_t digest[32];
+    assert(mt_sha256(key, 64, digest));
+    append(&request, 0x60, &version, 1);
+    append(&expected, 0x60, &version, 1);
+    append(&expected, 0x61, &state, 1);
+    append(&expected, 0x6E, digest, sizeof digest);
+    exchange(fixture, MT_QUERY, &request, &reply);
+    expect_ok(&reply, MT_QUERY + 1);
+    assert(reply.message.length == expected.size && !memcmp(reply.message.data, expected.data, expected.size));
 }
 
 static void verify_status(struct fixture *fixture, uint8_t wanted)
@@ -484,10 +502,13 @@ int main(int argc, char **argv)
     fixture.device = epk_device_open(directory, true);
     assert(fixture.device);
     check_info_random(&fixture, 1);
+    verify_unbound_identity(&fixture, after);
     key_request(&fixture, EPK_GEN_KEY_REQ, &reply);
     expect_ok(&reply, EPK_GEN_KEY_RESP);
     memcpy(original, field(&reply, EPK_TLV_PUBLIC_KEY, EPK_PUBLIC_SIZE).value, sizeof original);
     assert(memcmp(original, after, sizeof original) != 0);
+    verify_unbound_identity(&fixture, original);
+    puts("PASS locked query follows factory Slot 0 rotation");
     expect_protected_locked(&fixture);
     pin_operation(&fixture, EPK_PIN_VERIFY_REQ, &parameters, changed_derived, NULL, &reply);
     expect_verify(&reply, EPK_VERIFY_OK, 0);

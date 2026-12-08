@@ -316,6 +316,15 @@ bool mt_platform_public(void *context, uint8_t out[64])
     return ok;
 }
 
+/* 仅在调用栈中保留 Slot 0 的原始 X || Y，两条退出路径都擦除公钥。 */
+bool mt_platform_identity_fingerprint(void *device, uint8_t digest[32])
+{
+    uint8_t key[64];
+    bool ok = mt_platform_public(device, key) && mt_sha256(key, sizeof key, digest);
+    epk_crypto_clear(key, sizeof key);
+    return ok;
+}
+
 bool mt_platform_sign(void *context, const uint8_t digest[32], uint8_t out[64])
 {
     struct epk_device *device = context;

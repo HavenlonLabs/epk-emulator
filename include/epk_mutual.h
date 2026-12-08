@@ -79,6 +79,8 @@ bool mt_platform_now(uint32_t *now);
 bool mt_platform_live(void *device);
 const char *mt_platform_serial(void *device);
 bool mt_platform_public(void *device, uint8_t key[64]);
+/* 只输出当前 Slot 0 原始公钥的摘要，读取或计算失败返回假。 */
+bool mt_platform_identity_fingerprint(void *device, uint8_t digest[32]);
 bool mt_platform_random(void *device, uint8_t nonce[32]);
 bool mt_platform_sign(void *device, const uint8_t digest[32], uint8_t sig[64]);
 bool mt_sha256(const uint8_t *data, size_t len, uint8_t digest[32]);

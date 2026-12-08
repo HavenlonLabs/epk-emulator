@@ -117,6 +117,7 @@ class Device:
     def request(self, command, data=b"", error=None, expected_type=None):
         for frame in self.frames(command, data):
             self.proc.stdin.write(frame)
+        fragment_sizes = []
         total, payload, index = None, b"", 0
         expected_type = expected_type or (0x7F if error is not None else command + 1)
         while True:
@@ -127,6 +128,7 @@ class Device:
             assert bool(frame[3] & 16) == (error is not None)
             assert bool(frame[3] & 1) == (index == 0)
             assert binascii.crc_hqx(frame[:62], 0xFFFF) == int.from_bytes(frame[62:], "little")
+            fragment_sizes.append(frame[7])
             frame_total = struct.unpack_from("<H", frame, 60)[0]
             if total is None:
                 total = frame_total
@@ -137,6 +139,11 @@ class Device:
                 assert len(payload) == total and frame[6] == index
                 break
         fields = decode(payload)
+        if command == QUERY:
+            sizes = [8] if error is not None else ([52, 52, 14] if fields[0x61] == VERSION else [43])
+            assert index == len(sizes) and total == sum(sizes)
+            assert fragment_sizes == sizes
+            print(f"HID 17/{expected_type:02X} reports={sizes} payload={payload.hex()}")
         if command == REGISTER and error is None:
             assert len(payload) == 110 and index == 3
         if error is not None:
@@ -240,14 +247,19 @@ def check_seal_signature(device, nonce, public):
     print("PASS fresh HPKE Seal, independent ECDSA verification, modified Tx/enc/ciphertext/tag rejected")
 
 
-def status(device, bound=False, error=None):
+def status(device, bound=False, error=None, public=None):
     response = device.request(QUERY, version(), error)
     if error is not None:
         return
     expected = {0x60: VERSION, 0x61: bytes([bound])}
     if bound:
         expected.update({0x62: EXEC, 0x63: V["esm_fingerprint"]})
+        expected[0x64] = BID
+    fingerprint = response[0x6E]
+    assert len(fingerprint) == 32
+    expected[0x6E] = sha(public) if public is not None else fingerprint
     assert list(response.items()) == list(expected.items())
+    return response
 
 
 def legacy_request(digest):
@@ -380,10 +392,44 @@ def exercise(device):
     device.control(3)
     if not device.firmware:
         assert not temp.exists()
-    status(device, bound=True)
+    # 重启后分别验证锁定、解锁响应，独立比对持久内容及公钥摘要。
+    count = device.sign_calls()
+    locked = status(device, bound=True, public=pub)
+    if device.firmware:
+        device.control(14)
+        stored_id = device.read(16)
+    else:
+        record = device.path.read_bytes()
+        assert len(record) == 206 and sha(record[:174]) == record[174:]
+        stored_id = record[30:46]
+    assert locked[0x64] == stored_id
+    device.request(9, tlv(0x31, bytes(2)), 0x0B)
+    device.request(IMPORT, import_context(), 0x0B)
+    device.control(13, 1)
+    status(device, error=8)
+    device.control(13, 0)
+    if device.firmware:
+        device.control(8, 1)
+        status(device, error=8)
+        device.control(8, 0)
+    else:
+        slot = device.directory / "slot0.der"
+        saved = slot.with_suffix(".saved")
+        slot.rename(saved)
+        try:
+            status(device, error=8)
+        finally:
+            saved.rename(slot)
+    assert status(device, bound=True, public=pub) == locked
+    assert count == device.sign_calls()
     device.request(0x0B, legacy_request(digest), 0x0B)
     device.request(REGISTER, registration(response[0x67], digest), 0x0B)
     device.pin()
+    assert status(device, bound=True, public=pub) == locked
+    device.request(IMPORT, import_context(), 0x0B)
+    assert device.request(9, tlv(0x31, bytes(2)))[0x32] == pub
+    assert count == device.sign_calls()
+    print("PASS locked/unlocked metadata, persisted ID, independent SHA-256, read and hash failures, PIN and signing gates")
     device.request(0x0B, legacy_request(digest), 6)
     device.request(REGISTER, registration(response[0x67], digest), 0x10)
     response = begin(device, local_only=True)
@@ -571,7 +617,7 @@ def exercise(device):
     if device.firmware:
         device.control(4)
     else:
-        damaged = mutate(device.path.read_bytes())
+        damaged = mutate(device.path.read_bytes(), 30)  # 修改记录内的 ID，保留原摘要。
         device.path.write_bytes(damaged)
     status(device, error=0x11)
     device.request(0x0B, legacy_request(digest), 0x11)
@@ -584,11 +630,11 @@ def exercise(device):
         device.request(0x0B, legacy_request(digest), 0x11)
         device.control(8, 0)
     device.control(3)
-    status(device)
+    reset_view = status(device)
     device.request(0x09, tlv(0x31, b"\0\0"), 0x0C)
     device.pin(setup=True)
     new_pub, _, _ = bind_digest(device)
-    assert new_pub != pub
+    assert new_pub != pub and reset_view[0x6E] == sha(new_pub) != locked[0x6E]
     print("PASS corrupt record rejects authorization, PIN threshold reset and old trust removed")
 
     if not device.firmware:

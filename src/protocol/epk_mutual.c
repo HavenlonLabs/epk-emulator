@@ -7,9 +7,9 @@ enum {
     MT_VERSION = 1, MT_WECHATPAY_V3 = 1, MT_TTL_MS = 60000,
     TAG_VERSION = 0x60, TAG_STATE, TAG_EXECUTOR, TAG_FPR, TAG_ID, TAG_KEY, TAG_PROOF,
     TAG_NONCE, TAG_TX, TAG_CHALLENGE, TAG_TIME, TAG_PURPOSE, TAG_ENVELOPE, TAG_KEY_FPR,
-    TAG_SIGNATURE = 0x42
+    TAG_EPK_FPR = 0x6E, TAG_SIGNATURE = 0x42
 };
-enum { BIND_BEGIN_RESPONSE_SIZE = 106, BIND_RECEIPT_RESPONSE_SIZE = 110 };
+enum { BIND_BEGIN_RESPONSE_SIZE = 106, BIND_RECEIPT_RESPONSE_SIZE = 110, QUERY_BOUND_RESPONSE_SIZE = 118 };
 
 enum { REC_MAGIC = 0, REC_VERSION = 4, REC_STATE = 5, REC_GENERATION = 8,
        REC_EXECUTOR = 12, REC_ID = 30, REC_KEY = 46, REC_FPR = 110,
@@ -492,12 +492,17 @@ static uint8_t query(void *device, uint8_t *out, uint16_t *size)
     struct mt_record record;
     enum mt_load state = mt_platform_load(device, &record);
     if (state != MT_EMPTY && state != MT_BOUND) return MT_STORAGE;
+    /* 两种状态都从当前身份槽计算；所有可失败的读取均先于元数据编码。 */
+    uint8_t self_fingerprint[32];
+    if (!mt_platform_identity_fingerprint(device, self_fingerprint)) return MT_INTERNAL;
     const uint8_t wire_state = (uint8_t)state;
     emit(out, size, TAG_STATE, &wire_state, 1);
     if (state == MT_BOUND) {
         emit(out, size, TAG_EXECUTOR, record.executor, 18);
         emit(out, size, TAG_FPR, record.fingerprint, 32);
+        emit(out, size, TAG_ID, record.id, 16);
     }
+    emit(out, size, TAG_EPK_FPR, self_fingerprint, sizeof self_fingerprint);
     return MT_OK;
 }
 
@@ -513,8 +518,9 @@ uint8_t mt_command(void *device, struct mt_session *session, uint8_t type,
     mt_observe_request(session, type);
     if (type == MT_BIND_BEGIN) mt_cancel(session);
     if (version && *version == MT_VERSION) {
-        /* 登记回执是 110 B，其他指令沿用当前的容量门槛。 */
+        /* 查询按已绑定时最长载荷检查容量，供相同发送缓冲区分片。 */
         uint16_t required = type == MT_REGISTER ? BIND_RECEIPT_RESPONSE_SIZE : BIND_BEGIN_RESPONSE_SIZE;
+        if (type == MT_QUERY) required = QUERY_BOUND_RESPONSE_SIZE;
         if (capacity < required) status = MT_OVERFLOW;
         else {
             emit(out, size, TAG_VERSION, version, 1);
