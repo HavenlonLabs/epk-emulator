@@ -1,3 +1,4 @@
+/* 双向绑定及逐笔授权共用的协议编号、会话与平台边界。 */
 #ifndef EPK_MUTUAL_H
 #define EPK_MUTUAL_H
 
@@ -7,8 +8,15 @@
 
 /* 两端共享的 HID 编号。响应编号紧随请求编号。 */
 enum {
-    MT_QUERY = 0x17, MT_BIND_BEGIN = 0x19, MT_REGISTER = 0x1B,
-    MT_VERIFY = 0x1D, MT_AUTHORIZE = 0x1F, MT_IMPORT_BEGIN = 0x21
+    MT_QUERY = 0x17,
+    MT_BIND_BEGIN = 0x19,
+    MT_REGISTER = 0x1B,
+    MT_VERIFY = 0x1D,
+    MT_AUTHORIZE = 0x1F,
+    MT_IMPORT_BEGIN = 0x21,
+    /* 生命周期发起及签名命令，各自使用紧邻的偶数响应编号。 */
+    MT_CREDENTIAL_BEGIN = 0x23,
+    MT_CREDENTIAL_AUTHORIZE = 0x25
 };
 enum {
     MT_OK = 0, MT_OVERFLOW = 4, MT_DISABLED = 6, MT_PARAM = 7, MT_INTERNAL = 8,
@@ -38,20 +46,36 @@ struct mt_bind_context {
 };
 
 /* 单个槽位的阶段和 nonce 共同约束 USB/PIN 生命周期，由平台在锁定时清空。 */
-enum mt_phase { MT_IDLE, MT_BIND_PENDING, MT_IMPORT_PIN, MT_IMPORT_PENDING, MT_VERIFIED };
+enum mt_phase {
+    MT_IDLE,
+    MT_BIND_PENDING,
+    MT_IMPORT_PIN,
+    MT_IMPORT_PENDING,
+    MT_VERIFIED,
+    MT_CREDENTIAL_PENDING
+};
+/* 当前连接的易失授权。阶段、签发时刻和随机数共同限定一次签名。 */
 struct mt_session {
     enum mt_phase phase;
     uint32_t issued;
     uint8_t nonce[32];
+    /* 首绑和逐笔授权互斥，共用缓冲区以控制固件静态 RAM。 */
     union {
         struct mt_bind_context binding;
+        /* 记录 PIN 授权时的绑定信息，签发前再次检查目标和用途。 */
         struct {
             uint8_t generation[4];
             uint8_t executor[18];
             uint8_t id[16];
             uint8_t record_fpr[32];
             uint8_t purpose;
-            uint8_t tx[16];
+            /* 导入事务号与生命周期目标只在各自阶段有效，共享易失空间。 */
+            union {
+                /* 导入操作使用的事务 UUID。 */
+                uint8_t tx[16];
+                /* 生命周期操作选择的权威凭证 UUID。 */
+                uint8_t credential_id[16];
+            };
             uint8_t challenge[32];
             uint8_t key_fpr[32];
         } import;

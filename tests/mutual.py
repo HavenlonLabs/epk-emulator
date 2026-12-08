@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the same synthetic peer and acceptance cases against either production HID path."""
+"""使用相同的合成对端与协议向量验证固件和模拟器的正式 HID 路径。"""
 
 import argparse
 import binascii
@@ -314,6 +314,7 @@ def first_registration(device, readback_error):
     return receipt
 
 
+# 两种设备执行同一套报文，检查正常签名及篡改、超时和重放的拒绝结果。
 def exercise(device):
     status(device)
     device.request(QUERY, version() * 2, 7)
@@ -436,6 +437,33 @@ def exercise(device):
     recovered = check_receipt(device.request(REGISTER, registration(response[0x67], digest)), pub, serial)
     assert bind_digest(device) == (pub, serial, digest)
     print("PASS restart receipt, same Slot 0, context tamper and second binding rejected, SIG_MSG gate")
+
+    # 每次启用和删除均须重新验 PIN。独立重建两端签名原文，检查成功、重放和超时。
+    for purpose in (bytes([0x11]), bytes([0x13])):
+        target = mutate(TX)
+        scope = version() + tlv(0x6b, purpose) + tlv(0x62, EXEC) + tlv(0x64, BID) + tlv(0x6f, target)
+        device.request(0x23, scope, 0x0b)
+        for fault in ("purpose", "target", "proof", "timeout", "valid"):
+            device.pin()
+            nonce = device.request(0x23, scope)[0x67]
+            ttl = struct.pack(">I", 60000)
+            context = VERSION + purpose + EXEC + BID + target + nonce + TX + CHAL + ttl
+            proof = sign(sha(b"HAVENLON-ESM-CREDENTIAL-OFFER\0" + context))
+            request = scope + tlv(0x67, nonce) + tlv(0x68, TX) + tlv(0x69, CHAL) + tlv(0x70, ttl) + tlv(0x66, proof)
+            if fault == "purpose":
+                device.request(0x25, request[:7] + bytes([purpose[0] ^ 2]) + request[8:], 0x10)
+            elif fault == "target":
+                device.request(0x25, mutate(request, len(scope) - 1), 0x10)
+            elif fault == "proof":
+                device.request(0x25, mutate(request, len(request) - 1), 0x0f)
+            elif fault == "timeout":
+                device.advance(60000)
+                device.request(0x25, request, 0x10)
+            else:
+                signature = device.request(0x25, request)[0x42]
+                verify_signature(pub, sha(b"HAVENLON-EPK-CREDENTIAL-AUTH\0" + context), signature)
+            device.request(0x25, request, 0x10)
+    print("PASS lifecycle HID fresh PIN, purpose, target, offer, expiry and one-shot signature")
 
     def get_nonce():
         device.pin()

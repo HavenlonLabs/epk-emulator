@@ -1,13 +1,31 @@
-/* HID 双向绑定和受约束导入授权。实体 EPK 与模拟器共享此业务实现。 */
+/* HID 双向绑定、受约束导入和凭证生命周期授权。实体 EPK 与模拟器共享此业务实现。 */
 #include "epk_mutual.h"
 
 #include <string.h>
 
+/* 各命令共用 TLV 标签，固定用途和目标字段参与后续签名。 */
 enum {
-    MT_VERSION = 1, MT_WECHATPAY_V3 = 1, MT_TTL_MS = 60000,
-    TAG_VERSION = 0x60, TAG_STATE, TAG_EXECUTOR, TAG_FPR, TAG_ID, TAG_KEY, TAG_PROOF,
-    TAG_NONCE, TAG_TX, TAG_CHALLENGE, TAG_TIME, TAG_PURPOSE, TAG_ENVELOPE, TAG_KEY_FPR,
-    TAG_EPK_FPR = 0x6E, TAG_SIGNATURE = 0x42
+    MT_VERSION = 1,
+    MT_WECHATPAY_V3 = 1,
+    MT_TTL_MS = 60000,
+    TAG_VERSION = 0x60,
+    TAG_STATE,
+    TAG_EXECUTOR,
+    TAG_FPR,
+    TAG_ID,
+    TAG_KEY,
+    TAG_PROOF,
+    TAG_NONCE,
+    TAG_TX,
+    TAG_CHALLENGE,
+    TAG_TIME,
+    TAG_PURPOSE,
+    TAG_ENVELOPE,
+    TAG_KEY_FPR,
+    TAG_EPK_FPR = 0x6E,
+    TAG_CREDENTIAL_ID = 0x6F,
+    TAG_TTL = 0x70,
+    TAG_SIGNATURE = 0x42
 };
 enum { BIND_BEGIN_RESPONSE_SIZE = 106, BIND_RECEIPT_RESPONSE_SIZE = 110, QUERY_BOUND_RESPONSE_SIZE = 118 };
 
@@ -113,20 +131,18 @@ void mt_expire(struct mt_session *session, uint32_t now)
     if (session->phase != MT_IDLE && now - session->issued >= MT_TTL_MS) mt_cancel(session);
 }
 
-/* 11 has no purpose field. Only the next request may claim its successful
- * verification. An intervening report also ends an ongoing import sequence. */
+/* 只有紧邻验 PIN 的发起命令能认领授权；其他命令撤销待办。 */
 void mt_observe_request(struct mt_session *session, uint8_t type)
 {
-    if ((session->phase == MT_IMPORT_PIN && type != MT_IMPORT_BEGIN) ||
+    if ((session->phase == MT_IMPORT_PIN && type != MT_IMPORT_BEGIN && type != MT_CREDENTIAL_BEGIN) ||
+        (session->phase == MT_CREDENTIAL_PENDING && type != MT_CREDENTIAL_AUTHORIZE) ||
         (session->phase == MT_IMPORT_PENDING && type != MT_VERIFY) ||
         (session->phase == MT_VERIFIED && type != MT_AUTHORIZE))
         mt_cancel(session);
 }
 
-bool mt_is_message(uint8_t type)
-{
-    return type >= MT_QUERY && type <= MT_IMPORT_BEGIN + 1;
-}
+/* 仅识别已登记的双向绑定、导入和生命周期命令。 */
+bool mt_is_message(uint8_t type) { return type >= MT_QUERY && type <= MT_CREDENTIAL_AUTHORIZE + 1; }
 
 uint8_t mt_legacy_gate(void *device)
 {
@@ -351,10 +367,10 @@ void mt_pin_verified(void *device, struct mt_session *session)
     session->phase = MT_IMPORT_PIN;
 }
 
+/* 签名之前重新比对持久记录，避免沿用重新绑定前的授权。 */
 static bool same_binding(const struct mt_session *session, const struct mt_record *record)
 {
-    return session->context.import.purpose == MT_WECHATPAY_V3 &&
-           !memcmp(session->context.import.generation, record->generation, 4) &&
+    return !memcmp(session->context.import.generation, record->generation, 4) &&
            !memcmp(session->context.import.executor, record->executor, 18) &&
            !memcmp(session->context.import.id, record->id, 16) &&
            !memcmp(session->context.import.record_fpr, record->fingerprint, 32);
@@ -486,6 +502,102 @@ static uint8_t authorize_import(void *device, struct mt_session *session, struct
     return MT_OK;
 }
 
+/* 设备从当次 PIN 认领易失槽，核对绑定代际。启用、删除只能签发其各自的固定用途。 */
+static uint8_t credential_operation(void *device, struct mt_session *session, struct cursor c, bool begin,
+                                    uint32_t now, uint8_t *out, uint16_t *size)
+{
+    const uint8_t *purpose = take(&c, TAG_PURPOSE, 1);
+    const uint8_t *executor = take(&c, TAG_EXECUTOR, 18);
+    const uint8_t *binding = take(&c, TAG_ID, 16);
+    const uint8_t *target = take(&c, TAG_CREDENTIAL_ID, 16);
+    if (!purpose || (*purpose != 0x11 && *purpose != 0x13) || !executor || !valid_serial(executor) ||
+        !binding || !valid_uuid(binding) || !target || !valid_uuid(target))
+        return MT_PARAM;
+    /* 此快照只用于校验当前绑定，成功或失败都不修改持久记录。 */
+    struct mt_record record;
+    uint8_t gate = lookup_import(device, executor, binding, &record);
+    if (gate != MT_OK)
+        return gate;
+    if (begin && session->phase != MT_IMPORT_PIN)
+        return MT_PIN_LOCKED;
+    if (!begin && session->phase != MT_CREDENTIAL_PENDING)
+        return MT_TRANSACTION;
+    if (!same_binding(session, &record))
+        return MT_TRANSACTION;
+    gate = import_deadline(session->issued);
+    if (gate != MT_OK)
+        return gate;
+    if (begin) {
+        if (c.remaining)
+            return MT_PARAM;
+        session->phase = MT_CREDENTIAL_PENDING;
+        session->issued = now;
+        session->context.import.purpose = *purpose;
+        memcpy(session->context.import.credential_id, target, 16);
+        if (!mt_platform_random(device, session->nonce) || !nonzero(session->nonce, 32))
+            return MT_INTERNAL;
+        emit(out, size, TAG_NONCE, session->nonce, 32);
+        return MT_OK;
+    }
+
+    /* 只接受完整有序的授权字段。与本机保存的目标、用途和随机数逐一核对。 */
+    const uint8_t *nonce = take(&c, TAG_NONCE, 32);
+    const uint8_t *tx = take(&c, TAG_TX, 16);
+    const uint8_t *challenge = take(&c, TAG_CHALLENGE, 32);
+    const uint8_t *ttl = take(&c, TAG_TTL, 4);
+    const uint8_t *proof = take(&c, TAG_PROOF, 64);
+    static const uint8_t duration[] = {0, 0, 0xea, 0x60};
+    if (!nonce || !tx || !valid_uuid(tx) || !challenge || !nonzero(challenge, 32) || !ttl ||
+        memcmp(ttl, duration, 4) || !proof || c.remaining)
+        return MT_PARAM;
+    if (*purpose != session->context.import.purpose ||
+        memcmp(target, session->context.import.credential_id, 16) || memcmp(nonce, session->nonce, 32))
+        return MT_TRANSACTION;
+    if (!valid_signature(proof))
+        return MT_PROOF;
+
+    /* 两个固定域各含终止零，先验登记的 ESM 公钥，再签完全相同的上下文。 */
+    static const char offer[] = "HAVENLON-ESM-CREDENTIAL-OFFER";
+    static const char auth[] = "HAVENLON-EPK-CREDENTIAL-AUTH";
+    uint8_t bytes[sizeof offer + 136], digest[32], signature[64];
+    uint8_t *context = bytes + sizeof offer;
+    memcpy(bytes, offer, sizeof offer);
+    context[0] = MT_VERSION;
+    context[1] = *purpose;
+    memcpy(context + 2, record.executor, 18);
+    memcpy(context + 20, record.id, 16);
+    memcpy(context + 36, target, 16);
+    memcpy(context + 52, session->nonce, 32);
+    memcpy(context + 84, tx, 16);
+    memcpy(context + 100, challenge, 32);
+    memcpy(context + 132, duration, 4);
+    if (!mt_sha256(bytes, sizeof bytes, digest))
+        return MT_INTERNAL;
+    gate = proof_result(mt_verify_signature(record.key, digest, proof));
+    if (gate != MT_OK)
+        return gate;
+
+    /* 消费先于签名；耗时验签和签名返回时分别复查单调期限。 */
+    uint32_t issued = session->issued;
+    mt_cancel(session);
+    uint8_t *start = context - sizeof auth;
+    memcpy(start, auth, sizeof auth);
+    if (!mt_sha256(start, sizeof auth + 136, digest))
+        return MT_INTERNAL;
+    if (!mt_platform_live(device))
+        return MT_PIN_LOCKED;
+    gate = import_deadline(issued);
+    if (gate != MT_OK)
+        return gate;
+    if (!mt_platform_sign(device, digest, signature) || !valid_signature(signature))
+        return MT_INTERNAL;
+    gate = import_deadline(issued);
+    if (gate != MT_OK)
+        return gate;
+    emit(out, size, TAG_SIGNATURE, signature, 64);
+    return MT_OK;
+}
+
 /* 查询采用无 PIN 的非敏感状态门禁。出错不回传任何记录字段。 */
 static uint8_t query(void *device, uint8_t *out, uint16_t *size)
 {
@@ -506,6 +618,7 @@ static uint8_t query(void *device, uint8_t *out, uint16_t *size)
     return MT_OK;
 }
 
+/* 统一分派固定命令，先检查消息长度和输出容量，再调用对应的受约束处理器。 */
 uint8_t mt_command(void *device, struct mt_session *session, uint8_t type,
                    const uint8_t *in, uint16_t len, uint32_t now,
                    uint8_t *out, uint16_t capacity, uint16_t *size)
@@ -521,6 +634,10 @@ uint8_t mt_command(void *device, struct mt_session *session, uint8_t type,
         /* 查询按已绑定时最长载荷检查容量，供相同发送缓冲区分片。 */
         uint16_t required = type == MT_REGISTER ? BIND_RECEIPT_RESPONSE_SIZE : BIND_BEGIN_RESPONSE_SIZE;
         if (type == MT_QUERY) required = QUERY_BOUND_RESPONSE_SIZE;
+        if (type == MT_CREDENTIAL_BEGIN)
+            required = 39;
+        if (type == MT_CREDENTIAL_AUTHORIZE)
+            required = 71;
         if (capacity < required) status = MT_OVERFLOW;
         else {
             emit(out, size, TAG_VERSION, version, 1);
@@ -528,6 +645,11 @@ uint8_t mt_command(void *device, struct mt_session *session, uint8_t type,
             case MT_QUERY: if (!c.remaining) status = query(device, out, size); break;
             case MT_BIND_BEGIN: status = bind_begin(device, session, c, now, out, size); break;
             case MT_REGISTER: status = bind_register(device, session, c, out, size); break;
+            case MT_CREDENTIAL_BEGIN:
+            case MT_CREDENTIAL_AUTHORIZE:
+                status =
+                    credential_operation(device, session, c, type == MT_CREDENTIAL_BEGIN, now, out, size);
+                break;
             case MT_IMPORT_BEGIN: status = import_begin(device, session, c, now, out, size); break;
             case MT_VERIFY: status = verify_import(device, session, c, out, size); break;
             case MT_AUTHORIZE: status = authorize_import(device, session, c, out, size); break;
